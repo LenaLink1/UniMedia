@@ -223,6 +223,7 @@ jobs:
           IM = ""   # inline_message_id: set when the result goes into an inline message (the user typed @bot in some chat)
           QUALITY = (os.environ.get("QUALITY", "H").strip().upper() or "H")[:1]
           SHOW_SRC = True
+          USER_CAPTION = ""   # "caption: ..." written with the link; never printed (the log is public)
           SPOILER = os.environ.get("SPOILER", "true").strip().lower() != "false"
           UP = {"botapi": "b", "mtproto": "m"}.get(os.environ.get("UPLOAD_METHOD", "auto").strip().lower(), "a")
           MODE = "link" if os.environ.get("LINK_ONLY", "").strip().lower() == "true" else "download"
@@ -317,6 +318,7 @@ jobs:
               "unsupported": ("Link not supported", "See /help for supported sites.", None, False),
               "verify": ("Download failed", "The site is blocking this server.", "Try again later.", True),
               "limited": ("Download failed", "The site is limiting requests.", "Try again later.", True),
+              "igsession": ("Download failed", "Instagram refused the saved login.", "The bot admin needs to refresh the cookies.", True),
               "login": ("Download failed", "The post may be private or need a login.", None, False),
               "gone": ("Download failed", "The post was deleted or is unavailable.", None, False),
               "geo": ("Download failed", "Not available in this server's region.", None, False),
@@ -371,6 +373,11 @@ jobs:
 
           # The site is limiting this address or account (YouTube words it "This content isn't available")
           RATE_RE = re.compile(r"\[youtube[^\]]*\].*content isn.?t available|rate.?limit|http error 429|too many requests", re.I)
+
+
+          # Instagram answers HTTP 400 when it does not accept the saved session (often because of the server's address)
+          IG_400_RE = re.compile(r"\[instagram\].*http error 400", re.I)
+          IG_REJECTED = [False]
 
 
           def mt_on():
@@ -808,7 +815,7 @@ jobs:
 
           # ---------- Job payload ----------
           def load_job():
-              global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM, IMP, GIF, ASK, AUDIO, QCAP
+              global USER_CAPTION, URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM, IMP, GIF, ASK, AUDIO, QCAP
               global CB, JOB_ID, JOB_TOKEN, ATTEMPT, PROG_INT, HB_EVERY, NB, RP, MT_CONNS, VAULT
               if JOB:
                   try:
@@ -845,6 +852,7 @@ jobs:
                           VAULT = vc
                           SENSITIVE.append(vc)
                           print("::add-mask::" + vc)
+                      USER_CAPTION = str(d.get("cap", "") or "")[:1000]
                       rp = str(d.get("rp", "") or "")
                       RP = rp if re.fullmatch(r"\d{1,15}", rp) else ""
                       im = str(d.get("im", "") or "").strip()
@@ -906,6 +914,10 @@ jobs:
               r = cb_call("ck", h=host_of(URL), tries=2)
               if r and r.get("text"):
                   extra = parse_cookie_lines(r["text"])
+              # an Instagram login from the admin panel replaces the secret's Instagram cookies: two sessions are never mixed
+              ig = lambda k: k[0].lstrip(".").endswith("instagram.com")
+              if any(ig(k) and k[2] == "sessionid" for k in extra):
+                  base = {k: v for k, v in base.items() if not ig(k)}
               merged = dict(base)
               merged.update(extra)
               if not merged:
@@ -931,9 +943,9 @@ jobs:
 
 
           def source_caption():
-              if not SHOW_SRC:
-                  return ""
-              return '<a href="%s">%s</a>' % (htmllib.escape(URL, quote=True), T["source"])
+              """The user's own caption, then an empty line, then the Source link (when it is switched on)."""
+              source = '<a href="%s">%s</a>' % (htmllib.escape(URL, quote=True), T["source"]) if SHOW_SRC else ""
+              return "\n\n".join(x for x in (htmllib.escape(USER_CAPTION, quote=False), source) if x)
 
 
           # ---------- Files ----------
@@ -1509,6 +1521,29 @@ jobs:
                                for k, v in sorted(obj.items()))[:900]
 
 
+          def tiktok_live_items(data, fix):
+              """A post with live photos: the API lists the pictures and, at the same position, the moving version of each live
+              one. Returns [] when there is none, or when the two lists don't line up."""
+              images, moving = data.get("images"), data.get("live_images")
+              if not isinstance(images, list) or not isinstance(moving, list):
+                  return []
+              if len(images) != len(moving):
+                  print("tiktok: live list does not match the pictures:", len(moving), "of", len(images))
+                  return []
+              items, count = [], 0
+              for still, clip in list(zip(images, moving))[:MAX_ITEMS]:
+                  photo = {"url": fix(still), "kind": "photo", "weak": True}
+                  if isinstance(clip, str) and clip.startswith(("http", "/")):
+                      count += 1
+                      items.append({"url": fix(clip), "kind": "video", "gif": True, "weak": True,
+                                    "referer": "https://www.tiktok.com/", "alts": [photo]})
+                  else:
+                      items.append(photo)
+              print("tiktok: live photos", count, "of", len(items), "| entry types:",
+                    sorted({type(x).__name__ for x in moving}))
+              return items if count else []
+
+
           def tiktok_items(use_proxy):
               if "tiktok.com" not in host_of(URL):
                   return []
@@ -1533,10 +1568,13 @@ jobs:
               data = (d or {}).get("data") or {}
               if data.get("images") or out:
                   print("tiktok api fields:", field_names(data))
+              fix = lambda u: ("https://www.tikwm.com" + u) if str(u).startswith("/") else u
+              live = tiktok_live_items(data, fix)
+              if live:
+                  return live
               if out:
                   print("tiktok: pictures from the page,", len(out))
                   return out
-              fix = lambda u: ("https://www.tikwm.com" + u) if str(u).startswith("/") else u
               if data.get("images"):
                   print("tiktok: pictures from the api,", len(data["images"]))
                   return [{"url": fix(u), "kind": "photo", "weak": True} for u in data["images"][:MAX_ITEMS]]
@@ -2159,6 +2197,8 @@ jobs:
                       if got:
                           break
                       got, used = download_one(alt, i, use_proxy), alt
+                  if used.get("gif") and not AUDIO:   # a live photo goes out as a GIF
+                      got = [to_gif(f) for f in got]
                   if not got:
                       degraded("an item could not be downloaded")
                   elif used.get("weak"):
@@ -3202,7 +3242,20 @@ jobs:
               if got or fl["oversize"] or fl["filtered"]:
                   return got, err, fl
               used_proxy = False
-              if BLOCK_RE.search(err or "") or RATE_LIMITED[0]:
+              if IG_400_RE.search(err or "") and "sessionid=" in cookie_header_from_file("instagram.com"):
+                  IG_REJECTED[0] = True
+                  print("instagram: the saved session was refused, trying another connection")
+                  if ensure_proxy():
+                      used_proxy = True
+                      got, _, fl = run_ladder(limit, True)
+                      if got or fl["oversize"] or fl["filtered"]:
+                          return got, err, fl
+                  # public posts don't need the session: go on without it for the rest of the job
+                  NO_COOKIES[0] = True
+                  got, _, fl = run_ladder(limit, used_proxy)
+                  if got or fl["oversize"] or fl["filtered"]:
+                      return got, err, fl
+              if not used_proxy and (BLOCK_RE.search(err or "") or RATE_LIMITED[0]):
                   if ensure_proxy():
                       status.set(render(T["proxy"]), force=True)
                       got, err2, fl = run_ladder(limit, True)
@@ -3219,7 +3272,7 @@ jobs:
                   if got or fl["oversize"] or fl["filtered"]:
                       return got, err, fl
               # a newer yt-dlp does not lift a rate limit
-              if not RATE_LIMITED[0] and "unsupported url" not in (err or "").lower() and refresh_ytdlp():
+              if not RATE_LIMITED[0] and not IG_REJECTED[0] and "unsupported url" not in (err or "").lower() and refresh_ytdlp():
                   got, err2, fl = run_ladder(limit, used_proxy)
                   err = err2 or err
                   if got or fl["oversize"] or fl["filtered"]:
@@ -3345,7 +3398,7 @@ jobs:
                       fail_key("live")
                   if fl["oversize"]:
                       fail_key("toobig_botapi" if UP == "b" else "toobig")
-                  fail_key("limited" if RATE_LIMITED[0] else classify_error(last_err))
+                  fail_key("limited" if RATE_LIMITED[0] else "igsession" if IG_REJECTED[0] else classify_error(last_err))
 
               cut = len(got) > MAX_ITEMS
               candidates = [f for f in got[:MAX_ITEMS] if valid_media(f)]
@@ -3355,7 +3408,7 @@ jobs:
                   status.set(render(T["convert"]), force=True)
                   candidates = [to_mp3(f) for f in candidates[:1]]   # the audio of the first item
               elif GIF:
-                  candidates = [to_gif(f) for f in candidates]
+                  candidates = [f if f in GIF_FILES else to_gif(f) for f in candidates]
               for f in candidates:
                   if f not in GIF_FILES and f not in AUDIO_META:
                       ensure_faststart(f)

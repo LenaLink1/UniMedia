@@ -38,6 +38,7 @@
 // "chosen_inline_result" (leave allowed_updates unset, or list all four).
 //
 // "@bot /gif <link>" gives the GIF in the same way.
+// "<link> caption: text": the media is sent with that caption (above the Source link). Works inline too.
 // Inline mode (type @yourbot <link> in any chat): needs the COORD Durable Object and a VAULT_CHAT variable:
 //   1. create a private group, add the bot as admin, send /id there and put that number in VAULT_CHAT
 //   2. BotFather: /setinline (placeholder text) and /setinlinefeedback (100%)
@@ -69,7 +70,7 @@ const SITE_LABELS = "Instagram, TikTok, X, Pinterest, Reddit, YouTube";
 // (pinterest.* with any country domain is matched separately below)
 // ============================================================================
 
-const VERSION = "4.7";
+const VERSION = "4.9";
 const MAX_LINKS = 3;
 const QUALITY_NAMES = { H: "Best", M: "Medium", L: "Low" };
 const UPLOAD_NAMES = { a: "Auto", b: "Bot API", m: "MTProto" };
@@ -194,6 +195,7 @@ const T = {
     "\u2022 Q:H \u2014 Best available quality.",
     "\u2022 Q:M \u2014 Medium quality.",
     "\u2022 Q:L \u2014 Low quality.",
+    "\u2022 caption: text \u2014 Add your own caption (write it last).",
     "\u2022 \u00d7\u00d7 \u2014 Ignore all links in a message.",
     "",
     "<b>Commands</b>",
@@ -862,14 +864,16 @@ class Core {
     if (spec.key && spec.mode !== "link") {
       if (!opts.noCache) {
         const m = await this.freshMedia(spec.key, spec.p, now);
-        const ref = await this.freshRef(spec.key, spec.p, now);
+        // copied messages keep their caption, so they are only for requests without one
+        const ref = spec.p && spec.p.cap ? null : await this.freshRef(spec.key, spec.p, now);
         if (m || ref) {
           this.bump("cached");
           const p = spec.p || {};
-          return { state: "cached", ref, key: (m && m.key) || spec.key, media: m ? { items: m.f, sp: p.sp, n: p.n, u: p.u, rp: p.rp } : null };
+          return { state: "cached", ref, key: (m && m.key) || spec.key, media: m ? { items: m.f, sp: p.sp, n: p.n, u: p.u, rp: p.rp, cap: p.cap } : null };
         }
       }
-      const lid = await this.s.get("f:" + spec.key);
+      // a follower gets a copy of the leader's messages: captioned requests neither follow nor lead
+      const lid = spec.p && spec.p.cap ? null : await this.s.get("f:" + spec.key);
       if (lid) {
         const lj = await this.job(lid);
         if (lj && (lj.st === "queued" || lj.st === "running")) {
@@ -903,7 +907,7 @@ class Core {
     S.act[j.id] = { u: j.user, c: scope };
     S.q.push(j.id);
     await this.putJob(j);
-    if (j.key && j.mode !== "link") await this.s.put("f:" + j.key, j.id);
+    if (j.key && j.mode !== "link" && !(j.p && j.p.cap)) await this.s.put("f:" + j.key, j.id);
     await this.schedule();
     if (S.run.includes(j.id)) return { state: "started", id: j.id };
     return { state: "queued", id: j.id, pos: S.q.indexOf(j.id) + 1 };
@@ -928,7 +932,7 @@ class Core {
     const r = this.rateCheck(user, chat, this.lim(), 1, now);
     if (r) return { state: "rate", wait: r.wait, scope: r.scope };
     const sent = async (key) => {
-      return !!(await this.freshMedia(key, a.p, now)) || !!(await this.freshRef(key, a.p, now));
+      return !!(await this.freshMedia(key, a.p, now)) || (!a.p.cap && !!(await this.freshRef(key, a.p, now)));
     };
     const opts = [];
     for (const [h, size] of v.o) opts.push({ h, size, ready: await sent(pickKey(a.p, "R" + h)) });
@@ -952,7 +956,7 @@ class Core {
   async op_inq(a, now) {
     const v = (await this.freshMedia(a.key, { u: a.u }, now)) || (a.key ? await this.s.get("fi:" + a.key) : null);
     if (v && now - v.ts < DEDUP_TTL_MS && Array.isArray(v.f) && v.f.length) return { f: v.f };
-    await this.s.put("iq:" + a.id, { u: String(a.u).slice(0, 2000), q: a.q, user: String(a.user), ts: now, used: 0, am: a.am ? 1 : 0, gf: a.gf ? 1 : 0 });
+    await this.s.put("iq:" + a.id, { u: String(a.u).slice(0, 2000), q: a.q, user: String(a.user), ts: now, used: 0, am: a.am ? 1 : 0, gf: a.gf ? 1 : 0, cap: String(a.cap || "") });
     return { f: null };
   }
 
@@ -1052,7 +1056,7 @@ class Core {
       j.ids = ids;
       this.bump("ok");
       const fids = cleanFids(a.fids);
-      if (j.key && j.mode !== "link" && ids.length && a.reason !== "partial") {
+      if (j.key && j.mode !== "link" && ids.length && a.reason !== "partial" && !(j.p && j.p.cap)) {
         await this.s.put("d:" + j.key, { chat: j.chat, ids, ts: now });
       }
       // only a complete set: a file without a file_id must never be silently missing from a later delivery
@@ -1060,7 +1064,10 @@ class Core {
         await this.s.put("fi:" + j.key, { f: fids, ts: now }); // inline mode reuses these file_ids: no second download
         await this.s.put("fm:" + mediaKey(j.key), { f: fids, ts: now }); // chats reuse them with their own settings
       }
-      if (j.im) this.fx.push({ t: "ifin", im: j.im, f: fids[0] || null });
+      if (j.im) {
+        const p = j.p || {};
+        this.fx.push({ t: "ifin", im: j.im, f: fids[0] || null, c: captionHtml(p.cap) }); // inline never shows Source
+      }
       // remember the link of every message (lets /mp3 work as a reply to it)
       if (j.mode !== "link" && j.p && j.p.u) for (const id of ids.slice(0, 20)) await this.s.put("mm:" + j.chat + ":" + id, { u: String(j.p.u), t: now });
       await this.deliverFollowers(j, ids, fids);
@@ -1626,8 +1633,9 @@ async function editStatusIm(env, im, m) {
   return tg(env, "editMessageText", { inline_message_id: String(im), text: m.text, parse_mode: "HTML", reply_markup: m.kb || { inline_keyboard: [] } });
 }
 
-function inputMediaOf(f) {
+function inputMediaOf(f, caption) {
   const m = { type: f.t, media: f.i };
+  if (caption) Object.assign(m, { caption, parse_mode: "HTML" });
   if (f.t === "video") m.supports_streaming = true;
   if (f.t === "video" || f.t === "animation") {
     if (f.w && f.h) {
@@ -1641,9 +1649,9 @@ function inputMediaOf(f) {
 }
 
 // Turns an inline message into the finished media (the file is already on Telegram: only its file_id is used).
-async function finishInline(env, im, f) {
+async function finishInline(env, im, f, caption) {
   if (f) {
-    const r = await tg(env, "editMessageMedia", { inline_message_id: String(im), media: inputMediaOf(f), reply_markup: { inline_keyboard: [] } });
+    const r = await tg(env, "editMessageMedia", { inline_message_id: String(im), media: inputMediaOf(f, caption), reply_markup: { inline_keyboard: [] } });
     if (r.ok) return true;
     console.log("inline media edit failed:", String((r && r.description) || "").slice(0, 120));
   }
@@ -1670,13 +1678,13 @@ async function copyDelivered(env, to, from) {
 // Sends cached file_ids with the Spoiler and Source settings of the destination. Albums stay albums.
 async function sendCachedMedia(env, to, media) {
   const items = media.items;
-  const source = media.n && media.u ? `<a href="${escHtml(media.u).replace(/"/g, "&quot;")}">Source</a>` : "";
+  const under = captionHtml(media.cap, media.n, media.u);
   const base = { chat_id: cid(to.chat) };
   if (to.thread) base.message_thread_id = Number(to.thread);
   if (media.rp) base.reply_parameters = { message_id: Number(media.rp), allow_sending_without_reply: true };
   const dress = (f, i) => {
     const o = {};
-    const caption = [f.p, i === 0 ? source : ""].filter(Boolean).join("\n");
+    const caption = [f.p, i === 0 ? under : ""].filter(Boolean).join("\n");
     if (caption) Object.assign(o, { caption, parse_mode: "HTML" });
     if (media.sp && ["photo", "video", "animation"].includes(f.t)) o.has_spoiler = true;
     if (f.t === "video") o.supports_streaming = true;
@@ -1737,7 +1745,7 @@ async function runFx(env, co, fx, base, depth) {
     } else if (e.t === "edit") {
       jobs.push(e.im ? editStatusIm(env, e.im, fxMessage(e)) : editStatus(env, e.chat, e.msg, fxMessage(e)));
     } else if (e.t === "ifin") {
-      jobs.push(finishInline(env, e.im, e.f));
+      jobs.push(finishInline(env, e.im, e.f, e.c));
     } else if (e.t === "del") {
       jobs.push(tg(env, "deleteMessage", { chat_id: cid(e.chat), message_id: Number(e.msg) }));
     } else if (e.t === "deliver") {
@@ -2519,6 +2527,39 @@ function extractOpenUrls(msg) {
   return out;
 }
 
+// "caption: <text>": everything after it is the user's caption, not options or links. Returns the message without that
+// part (for parsing) and the caption. When the link comes after the caption, the caption ends where the link starts.
+const CAPTION_RE = /(^|\s)caption:/i;
+const CAPTION_MAX = 1000; // Telegram allows 1024, and "Source" and "Part 1/3" share it
+
+function splitCaption(msg) {
+  const text = msg.text || msg.caption || "";
+  const m = CAPTION_RE.exec(text);
+  if (!m) return { msg, cap: "" };
+  const start = m.index + m[1].length;
+  const after = start + "caption:".length;
+  const entities = msg.entities || msg.caption_entities || [];
+  const linkBefore =
+    /https?:\/\//i.test(text.slice(0, start)) ||
+    entities.some((e) => e.type === "text_link" && e.offset < start) ||
+    !!(msg.reply_to_message && extractUrls(msg.reply_to_message).length);
+  let end = text.length;
+  if (!linkBefore) {
+    const link = /(?:PRIXT[ \t]*<?)?https?:\/\//i.exec(text.slice(after));
+    if (link) end = after + link.index;
+  }
+  let cap = text.slice(after, end).trim().slice(0, CAPTION_MAX);
+  if (/[\uD800-\uDBFF]$/.test(cap)) cap = cap.slice(0, -1); // never cut an emoji in half
+  const rest = text.slice(0, start) + " " + text.slice(end);
+  const kept = entities.filter((e) => e.offset < start);
+  return { msg: { ...msg, text: rest.trim(), caption: undefined, entities: kept, caption_entities: undefined }, cap };
+}
+
+const sourceLink = (u) => `<a href="${escHtml(u).replace(/"/g, "&quot;")}">Source</a>`;
+// The caption under a delivered file: the user's text, then an empty line, then Source (when it is switched on).
+const captionHtml = (cap, showSource, u) =>
+  [cap ? escHtml(cap) : "", showSource && u ? sourceLink(u) : ""].filter(Boolean).join("\n\n");
+
 function parseQuality(msg) {
   const m = (msg.text || msg.caption || "").match(Q_RE);
   return m ? m[1].toUpperCase() : null;
@@ -2915,10 +2956,10 @@ const SITE_HOST = (u) => {
 };
 
 // Results for a link whose files are already on Telegram: picking one sends it at once.
-function cachedResults(f, url) {
+function cachedResults(f, url, caption) {
   const n = f.length;
   const host = SITE_HOST(url);
-  return f.slice(0, 10).map((r, i) => {
+  const results = f.slice(0, 10).map((r, i) => {
     const id = "c" + i;
     const tag = n > 1 ? ` ${i + 1}/${n}` : "";
     if (r.t === "photo") return { type: "photo", id, photo_file_id: r.i, title: "Photo" + tag, description: host };
@@ -2927,6 +2968,7 @@ function cachedResults(f, url) {
     if (r.t === "document") return { type: "document", id, document_file_id: r.i, title: "File" + tag, description: host };
     return { type: "video", id, video_file_id: r.i, title: "Video" + tag, description: host };
   });
+  return caption ? results.map((r) => ({ ...r, caption, parse_mode: "HTML" })) : results;
 }
 
 async function handleInlineQuery(iq, env, base) {
@@ -2938,7 +2980,9 @@ async function handleInlineQuery(iq, env, base) {
     await answer([]);
     return;
   }
-  const text = String(iq.query || "");
+  const parsed = splitCaption({ text: String(iq.query || "") });
+  const text = parsed.msg.text;
+  const cap = parsed.cap;
   const url = extractUrls({ text })[0];
   if (!url) {
     await answer([], { button: { text: T.inButton, start_parameter: "inline" } });
@@ -2956,14 +3000,14 @@ async function handleInlineQuery(iq, env, base) {
   const id = newId();
   let r = { f: null };
   try {
-    r = await co.call("inq", { key, id, u: url, q: quality, user: String(uid), am, gf });
+    r = await co.call("inq", { key, id, u: url, q: quality, user: String(uid), am, gf, cap });
   } catch (e) {
     console.log("inline lookup failed:", e && e.message);
     await answer([]);
     return;
   }
   if (r.f) {
-    await answer(cachedResults(r.f, url), { cache_time: 60 });
+    await answer(cachedResults(r.f, url, captionHtml(cap) /* inline results never carry Source */), { cache_time: 60 });
     return;
   }
   const host = SITE_HOST(url);
@@ -3030,11 +3074,11 @@ async function startInline(env, id, im, uid, base) {
   try {
     const known = key ? await co.call("fidGet", { key, u: t.rec.u }) : { f: null };
     if (known.f) {
-      await finishInline(env, im, known.f[0]);
+      await finishInline(env, im, known.f[0], captionHtml(t.rec.cap));
       return "ok";
     }
     const lim = limitsOf(env, g);
-    const p = { u: t.rec.u, c: String(env.VAULT_CHAT), t: "", s: "", q: t.rec.q, n: s.n, sp: s.sp, up: s.up, m: "", im, ...(am ? { am: 1 } : {}), ...(gf ? { gf: 1 } : {}) };
+    const p = { u: t.rec.u, c: String(env.VAULT_CHAT), t: "", s: "", q: t.rec.q, n: s.n, sp: s.sp, up: s.up, m: "", im, ...(am ? { am: 1 } : {}), ...(gf ? { gf: 1 } : {}), ...(t.rec.cap ? { cap: t.rec.cap } : {}) };
     const r = await co.call("submit", {
       id, user: String(uid), chat: String(env.VAULT_CHAT), cs: "i:" + uid, thread: "", sid: "", key, mode: "download", p,
       noCache: true, adm: isAdmin(env, g, uid), base, lim, im,
@@ -3267,7 +3311,7 @@ async function legacyStart(env, p, id, base) {
   return r.ok;
 }
 
-async function startJobs(msg, env, urls, wantsLink, s, quality, g, base, openSet = new Set(), wantsGif = false, wantsMp3 = false, askSet = new Set()) {
+async function startJobs(msg, env, urls, wantsLink, s, quality, g, base, openSet = new Set(), wantsGif = false, wantsMp3 = false, askSet = new Set(), cap = "") {
   const thread = threadOf(msg);
   const lim = limitsOf(env, g);
   const co = coordOf(env);
@@ -3297,6 +3341,7 @@ async function startJobs(msg, env, urls, wantsLink, s, quality, g, base, openSet
       ...(wantsGif && !wantsLink ? { gf: 1 } : {}),
       ...(wantsMp3 && !wantsLink ? { am: 1 } : {}),
       ...(askSet.has(url) ? { ask: 1 } : {}),
+      ...(cap && !wantsLink ? { cap } : {}),
     };
     let key = wantsLink ? "" : dedupeKey(url, quality, s);
     if (key && p.imp) key += "|imp"; // a PRIXT run never joins (or reuses) a normal run of the same link
@@ -3665,14 +3710,17 @@ async function handleUpdate(update, env, base) {
     return;
   }
 
-  const wantsLink = await linkRequested(text, env);
-  const wantsMp3 = !wantsLink && (await mp3Requested(text, env));
-  const wantsGif = !wantsLink && !wantsMp3 && (await gifRequested(text, env)); // /link wins, then /mp3
-  const openUrls = extractOpenUrls(msg);
+  const { msg: bare, cap } = splitCaption(msg);
+  const words = bare.text || bare.caption || ""; // links and options are read from this; the caption is not searched
+  const replied = msg.reply_to_message ? splitCaption(msg.reply_to_message).msg : null;
+  const wantsLink = await linkRequested(words, env);
+  const wantsMp3 = !wantsLink && (await mp3Requested(words, env));
+  const wantsGif = !wantsLink && !wantsMp3 && (await gifRequested(words, env)); // /link wins, then /mp3
+  const openUrls = extractOpenUrls(bare);
   const openSet = new Set(openUrls);
-  let all = extractUrls(msg);
+  let all = extractUrls(bare);
   for (const h of openUrls) if (!all.includes(h)) all.push(h);
-  if ((wantsLink || wantsGif || wantsMp3) && all.length === 0 && msg.reply_to_message) all = extractUrls(msg.reply_to_message);
+  if ((wantsLink || wantsGif || wantsMp3) && all.length === 0 && msg.reply_to_message) all = extractUrls(replied);
   if (wantsMp3 && all.length === 0 && msg.reply_to_message && !text.includes(SKIP_MARK)) {
     // a reply to a video the bot sent: its link is remembered
     const src = await sourceOfBotMessage(env, msg);
@@ -3687,7 +3735,7 @@ async function handleUpdate(update, env, base) {
   if (text.includes(SKIP_MARK) && (all.length > 0 || /https?:\/\//i.test(text))) return;
 
   if (all.length === 0) {
-    if (!isPrivate && PRIXT_WORD.test(text) && !/https?:\/\//i.test(text)) return; // groups: the word PRIXT without a link gets no answer
+    if (!isPrivate && PRIXT_WORD.test(words) && !/https?:\/\//i.test(words)) return; // groups: the word PRIXT without a link gets no answer
     if (wantsLink) {
       await reply(env, msg, T.linkUsage);
     } else if (wantsGif) {
@@ -3696,7 +3744,7 @@ async function handleUpdate(update, env, base) {
       await reply(env, msg, T.mp3Usage);
     } else if (isPrivate && text && !text.startsWith("/")) {
       // In groups, ordinary chat is ignored. In private chat the user deserves an answer.
-      await reply(env, msg, /https?:\/\//i.test(text) ? T.unsupported : T.sendLink);
+      await reply(env, msg, /https?:\/\//i.test(words) ? T.unsupported : T.sendLink);
     }
     return;
   }
@@ -3715,14 +3763,14 @@ async function handleUpdate(update, env, base) {
 
   const thread = threadOf(msg);
   const s = await loadSettings(env, settingsKey(msg.chat.id, thread));
-  const quality = parseQuality(msg) || s.q;
+  const quality = parseQuality(bare) || s.q;
   // Quality Control: for the sites the chat switched on (or every link when All is on), the runner shows the quality
   // buttons first. Not when the message already says Q:H / Q:M / Q:L, or asks for /link, /gif or /mp3.
   const askSet = new Set();
-  if (!wantsLink && !wantsGif && !wantsMp3 && !parseQuality(msg) && coordOf(env) && s.qc) {
+  if (!wantsLink && !wantsGif && !wantsMp3 && !parseQuality(bare) && coordOf(env) && s.qc) {
     for (const u of urls) if (qcApplies(s.qc, platformOf(u))) askSet.add(u);
   }
-  const started = await startJobs(msg, env, urls, wantsLink, s, quality, g, base, openSet, wantsGif, wantsMp3, askSet);
+  const started = await startJobs(msg, env, urls, wantsLink, s, quality, g, base, openSet, wantsGif, wantsMp3, askSet, cap);
 
   if (all.length > MAX_LINKS) await reply(env, msg, T.tooMany, { disable_notification: true });
 
