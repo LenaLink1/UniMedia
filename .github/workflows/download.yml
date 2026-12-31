@@ -1,0 +1,3662 @@
+name: Download
+run-name: Download
+
+# Notes
+# - Tools (yt-dlp, telethon, ffmpeg, an optional free WARP tunnel) live in a cache that is refreshed every
+#   UPDATE_EVERY_DAYS days, not on every run. If yt-dlp fails with the cached version it updates itself once.
+# - To force a fresh tool install right now: change "tools-v2" in the cache key below to "tools-v3"
+#   (or delete the cache under Actions -> Caches).
+# - Quality Control (a chat setting): for the sites switched on, the runner first lists the real qualities of the link as
+#   buttons in the status message and ends; the Worker starts a new job with the picked height (quality "R720") or audio.
+# - "/mp3 <link>": only the sound, as an mp3 with cleaned title/artist, album and year when known, and a square cover.
+# - "/gif <link>": videos are sent as Telegram GIFs (sound removed, H.264 mp4, sent as an animation).
+# - A message "PRIXT<link>" (word PRIXT right before the link) lets the bot try a site that is not on the list:
+#   yt-dlp first (browser-like request), then the page reader. Only public internet addresses are allowed.
+# - To add a site: edit the "SUPPORTED SITES" block inside the Python script below (and SITES in worker.js).
+# - All texts the bot sends are in the "Bot texts" block (dict T) of the script below. Keep them emoji-free.
+# - Optional secrets: TG_API_ID + TG_API_HASH (files over 50 MB), YTDLP_COOKIES (Netscape cookies.txt),
+#   YTDLP_PROXY (your own proxy URL; if absent the free WARP tunnel is used when a site blocks this server).
+#   Cookies can also be managed from Telegram with /admin in the bot (they are merged with YTDLP_COOKIES).
+# - Optional repository variable (Settings -> Secrets and variables -> Actions -> Variables):
+#   MT_CONNS = number of parallel connections for large MTProto uploads (default 6, 1 turns it off).
+#   MT_SPOILER = set to 0 to switch the spoiler on large (MTProto) files off; it is on by default.
+# - The job talks to the bot's Worker (heartbeat, Cancel button, result, cookies). Without that address in the
+#   job (manual runs) all of this is simply skipped.
+# - Warm runners: after a job the runner can stay alive for a few minutes (set in the bot's admin panel, Limits)
+#   and takes the next job at once. Every job still runs in its own process; the runner ends by itself when it
+#   has been idle for that time or reached its maximum life.
+
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Encrypted job (filled in by the bot, leave empty for manual tests)"
+        required: false
+        default: ""
+      url:
+        description: "Manual test: link to download"
+        required: false
+        default: ""
+      chat_id:
+        description: "Manual test: Telegram chat id (group ids look like -100123...)"
+        required: false
+        default: ""
+      thread_id:
+        description: "Manual test: topic (thread) id, empty for General topic"
+        required: false
+        default: ""
+      status_id:
+        description: "Manual test: status message id to update (optional)"
+        required: false
+        default: ""
+      quality:
+        description: "Manual test: H = best available, M = up to 720p, L = up to 480p"
+        type: choice
+        options:
+          - H
+          - M
+          - L
+        default: H
+      upload_method:
+        description: "Manual test: auto = Bot API for small files and MTProto for big ones"
+        type: choice
+        options:
+          - auto
+          - botapi
+          - mtproto
+        default: auto
+      spoiler:
+        description: "Manual test: hide media behind a spoiler"
+        type: boolean
+        required: false
+        default: true
+      link_only:
+        description: "Manual test: send only the direct media link"
+        type: boolean
+        required: false
+        default: false
+
+permissions: {}
+
+env:
+  UPDATE_EVERY_DAYS: "7"
+  TOOLS_DIR: /home/runner/dltools
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345   # a warm runner may stay up for a long while (its life is set in the bot's admin panel)
+    steps:
+      - name: Tools cache key
+        id: ck
+        run: |
+          echo "bucket=$(( $(date +%s) / 86400 / UPDATE_EVERY_DAYS ))" >> "$GITHUB_OUTPUT"
+          echo "py=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" >> "$GITHUB_OUTPUT"
+
+      - name: Restore tools cache
+        id: tools
+        uses: actions/cache/restore@v5
+        with:
+          path: /home/runner/dltools
+          key: tools-v3-${{ runner.os }}-py${{ steps.ck.outputs.py }}-${{ steps.ck.outputs.bucket }}
+          restore-keys: |
+            tools-v3-${{ runner.os }}-py${{ steps.ck.outputs.py }}-
+
+      # Runs only when there is no fresh cache (about once per UPDATE_EVERY_DAYS days).
+      # A stale cache is restored first, so this is an in-place upgrade, not a full reinstall.
+      - name: Install tools
+        if: steps.tools.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          T="$TOOLS_DIR"
+          mkdir -p "$T/bin"
+          if [ ! -x "$T/venv/bin/python" ]; then
+            python3 -m venv "$T/venv" || {
+              echo "python3-venv is missing, installing it (one time)"
+              sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv
+              rm -rf "$T/venv"
+              python3 -m venv "$T/venv"
+            }
+          fi
+          PIPX="$T/venv/bin/python -m pip"
+          $PIPX install --disable-pip-version-check --progress-bar off -U \
+            'yt-dlp[default,curl-cffi]' requests cryptography 'telethon>=1.36' PySocks
+          $PIPX install --disable-pip-version-check --progress-bar off -U cryptg \
+            || echo "cryptg not available, uploads will just be a bit slower"
+          if [ ! -x "$T/bin/ffmpeg" ] || [ ! -x "$T/bin/ffprobe" ]; then
+            curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 300 \
+              https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz \
+              | tar -xJ --strip-components=2 -C "$T/bin" --wildcards '*/bin/ffmpeg' '*/bin/ffprobe' \
+              || echo "static ffmpeg download failed, the next step falls back to apt"
+          fi
+          # Optional free alternative connection: Cloudflare WARP exposed as a local SOCKS proxy (wireproxy).
+          # It is only used when a site blocks this server. Nothing here can fail the step.
+          (
+            set +e
+            W="$T/warp"
+            mkdir -p "$W"
+            asset() {
+              curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$1/releases/latest" \
+                | "$T/venv/bin/python" -c 'import sys, json, re; d = json.load(sys.stdin); p = re.compile(sys.argv[1]); print(next((a["browser_download_url"] for a in d["assets"] if p.search(a["name"])), ""))' "$2"
+            }
+            if [ ! -x "$T/bin/wgcf" ]; then
+              U=$(asset ViRb3/wgcf 'linux_amd64$')
+              [ -n "$U" ] && curl -fsSL -o "$T/bin/wgcf" "$U" && chmod +x "$T/bin/wgcf"
+            fi
+            if [ ! -x "$T/bin/wireproxy" ]; then
+              U=$(asset pufferffish/wireproxy 'linux_amd64\.tar\.gz$')
+              [ -n "$U" ] && curl -fsSL "$U" | tar -xz -C "$T/bin" --wildcards '*wireproxy' && chmod +x "$T/bin/wireproxy"
+            fi
+            if [ -x "$T/bin/wgcf" ] && [ -x "$T/bin/wireproxy" ] && [ ! -f "$W/wireproxy.conf" ]; then
+              cd "$W"
+              for i in 1 2 3; do
+                "$T/bin/wgcf" register --accept-tos >/dev/null 2>&1 && "$T/bin/wgcf" generate >/dev/null 2>&1 && break
+                sleep 3
+              done
+              if [ -f "$W/wgcf-profile.conf" ]; then
+                printf 'WGConfig = %s\n\n[Socks5]\nBindAddress = 127.0.0.1:40000\n' "$W/wgcf-profile.conf" > "$W/wireproxy.conf"
+              fi
+            fi
+            if [ -f "$W/wireproxy.conf" ]; then echo "free WARP tunnel prepared"; else echo "free WARP tunnel not available (optional)"; fi
+          ) || true
+
+      - name: Save tools cache
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: /home/runner/dltools
+          key: ${{ steps.tools.outputs.cache-primary-key }}
+
+      - name: Download and send
+        timeout-minutes: 340
+        env:
+          JOB: ${{ inputs.job }}
+          URL: ${{ inputs.url }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          THREAD_ID: ${{ inputs.thread_id }}
+          STATUS_ID: ${{ inputs.status_id }}
+          QUALITY: ${{ inputs.quality }}
+          UPLOAD_METHOD: ${{ inputs.upload_method }}
+          SPOILER: ${{ inputs.spoiler }}
+          LINK_ONLY: ${{ inputs.link_only }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
+          YTDLP_PROXY: ${{ secrets.YTDLP_PROXY }}
+          MT_CONNS: ${{ vars.MT_CONNS }}
+          MT_SPOILER: ${{ vars.MT_SPOILER }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          export PATH="$TOOLS_DIR/venv/bin:$TOOLS_DIR/bin:$PATH"
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            echo "ffmpeg missing, installing from apt (rare fallback)"
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg
+          fi
+          W="$RUNNER_TEMP/prixt"
+          mkdir -p "$W"
+          cat > "$W/main.py" <<'PY'
+          import asyncio, base64, glob, hashlib, html as htmllib, importlib, ipaddress, json, math, os, re, shutil, signal, socket, subprocess, sys, threading, time, traceback
+          from urllib.parse import urljoin, urlparse
+          import requests
+
+          TOKEN = os.environ["BOT_TOKEN"]
+          API = "https://api.telegram.org/bot" + TOKEN
+
+          JOB = os.environ.get("JOB", "").strip()
+          URL = os.environ.get("URL", "").strip()
+          CHAT = os.environ.get("CHAT_ID", "").strip()
+          THREAD = os.environ.get("THREAD_ID", "").strip()
+          STATUS = os.environ.get("STATUS_ID", "").strip()
+          GIF = False   # "/gif" job: videos are sent as Telegram GIFs (silent, looping)
+          ASK = False   # Quality Control job: show the quality buttons first, download after the pick
+          AUDIO = False   # "/mp3" job: only the sound, as an mp3 with tags and a cover
+          QCAP = None   # exact height picked in the quality menu (the quality "R720")
+          IMP = False   # "PRIXT<link>" job: any public site is allowed and files are fetched with a browser-like request first
+          VAULT = ""   # private chat of the bot, used to read the file_id of a large upload
+          IM = ""   # inline_message_id: set when the result goes into an inline message (the user typed @bot in some chat)
+          QUALITY = (os.environ.get("QUALITY", "H").strip().upper() or "H")[:1]
+          SHOW_SRC = True
+          SPOILER = os.environ.get("SPOILER", "true").strip().lower() != "false"
+          UP = {"botapi": "b", "mtproto": "m"}.get(os.environ.get("UPLOAD_METHOD", "auto").strip().lower(), "a")
+          MODE = "link" if os.environ.get("LINK_ONLY", "").strip().lower() == "true" else "download"
+          API_ID = os.environ.get("TG_API_ID", "").strip()
+          API_HASH = os.environ.get("TG_API_HASH", "").strip()
+          MT_OK = bool(API_ID and API_HASH)
+
+
+          def _int_env(name, default, lo, hi):
+              try:
+                  v = int((os.environ.get(name, "") or "").strip() or default)
+              except ValueError:
+                  v = default
+              return max(lo, min(hi, v))
+
+
+          MT_CONNS = _int_env("MT_CONNS", 6, 1, 10)   # parallel MTProto upload connections (1 = off)
+          MT_SPOILER = (os.environ.get("MT_SPOILER", "") or "").strip().lower() not in ("0", "false", "off", "no")  # spoiler on large files
+          CB, JOB_ID, JOB_TOKEN = "", "", ""          # Worker callback address, job id, job token (set by load_job)
+          NB = False                                  # True: the Worker has no queue, so no Cancel/Retry buttons and no heartbeats
+          SV = bool(os.environ.get("DL_SUP"))         # running under the supervisor: this runner may serve further jobs
+          RP = ""                                     # id of the user's own message to reply to (only when it was not deleted)
+          ATTEMPT = 0
+          PROG_INT = 7.0                              # seconds between live progress edits (the Worker raises it when jobs share a chat)
+          HB_EVERY = 5.0                              # seconds between heartbeats
+          MAX_ITEMS = 30                              # most files taken from one post
+          TOOLS_DIR = os.environ.get("TOOLS_DIR", "/home/runner/dltools")
+
+          MB = 1024 * 1024
+          BOT_LIMIT = 49 * MB          # Bot API upload limit (with margin)
+          MT_LIMIT = 1900 * MB         # MTProto bot upload limit is about 2000 MiB (with margin)
+          SPLIT_PART = 1024 * MB       # target size per part when splitting huge videos
+          SPLIT_MAX = 4096 * MB        # biggest video that is downloaded and sent in parts (the runner's disk is limited)
+          ALBUM_MAX_TOTAL = 150 * MB   # max total size for one album request
+          META = "/tmp/dlbot_meta.json"
+          DONE = "/tmp/dlbot_done"     # marker: the job already reported its own result to Telegram
+          COOKIES_FILE = "/tmp/ytdlp_cookies.txt"
+
+          # Quality ladder: height caps from best to worst. H starts at best, M at 720, L at 480.
+          LADDER = [None, 1080, 720, 480, 360]
+          START = {"H": 0, "M": 2, "L": 3}
+
+          # ============================================================================
+          #  SUPPORTED SITES  <-- to add a site, add its domain here AND to SITES in worker.js
+          #  (lowercase, no "www." - subdomains such as www., m., vm. match automatically)
+          # ============================================================================
+          SITES = [
+              "instagram.com", "tiktok.com", "twitter.com", "x.com", "reddit.com", "redd.it", "pin.it",
+              "youtube.com", "youtu.be", "pornhub.com", "pimpbunny.com",
+          ]
+          # pinterest.* with any country domain is matched separately below.
+          # ============================================================================
+          ALLOWED = re.compile(
+              r"^https?://(?:[a-z0-9-]+\.)*(?:" + "|".join(re.escape(s) for s in SITES)
+              + r"|pinterest\.[a-z]{2,3}(?:\.[a-z]{2})?)(?:[/?#]|$)",
+              re.I,
+          )
+
+          # ---------- Bot texts (edit freely; keep them emoji-free) ----------
+          T = {
+              "download": "Downloading",
+              "merge": "Merging audio and video",
+              "pick": "<b>Choose a quality from below</b>",
+              "convert": "Converting the audio",
+              "upload": "Uploading",
+              "lower": "File is large, trying a lower quality",
+              "update": "Updating the downloader",
+              "proxy": "Retrying through another connection",
+              "scrape": "Looking for the media on the page",
+              "split": "Large file \u00b7 sending in %d parts",
+              "part": "Part %d/%d",
+              "prep": "Preparing the upload",
+              "left": "remaining",
+              "audio": "audio",
+              "video": "video",
+              "source": "Source",
+              "cancelled": "<b>Cancelled</b>\nThe download was stopped.",
+              "partial": "<b>Sent %d of %d files</b>\nThe rest could not be delivered.",
+              "cut_note": "Only the first <b>%d</b> items of this post were sent.",
+              "link_one": "Direct link",
+              "link_many": "Direct link %d/%d",
+              "link_video": "Video: ",
+              "link_audio": "Audio: ",
+              "link_ip": "(works only from the server that made it, so it may not open on your device)",
+              "link_stream": "(stream playlist: open it in a player such as VLC)",
+              "link_expire": "Direct links expire after a while.",
+          }
+
+          # Every error the user can see has the same shape: a title line, then one line with the reason and the
+          # next step (key -> title, reason, next step, retry button?)
+          ERR = {
+              "unsupported": ("Link not supported", "See /help for supported sites.", None, False),
+              "verify": ("Download failed", "The site is blocking this server.", "Try again later.", True),
+              "limited": ("Download failed", "The site is limiting requests.", "Try again later.", True),
+              "login": ("Download failed", "The post may be private or need a login.", None, False),
+              "gone": ("Download failed", "The post was deleted or is unavailable.", None, False),
+              "geo": ("Download failed", "Not available in this server's region.", None, False),
+              "nomedia": ("Download failed", "No downloadable media found in this link.", None, False),
+              "unknown": ("Download failed", "Something went wrong.", "Try again.", True),
+              "toobig": ("File too large", "Too large even at the lowest quality.", None, False),
+              "splitfail": ("Upload failed", "Couldn't split the video into parts.", "Try again.", True),
+              "toobig_botapi": ("File too large", "Over 50 MB.", "Set Upload to Auto in /setting.", False),
+              "nobig": ("File too large", "Over 50 MB and large uploads aren't enabled.", None, False),
+              "live": ("Live stream", "Live streams aren't supported.", "Send the link again after it ends.", False),
+              "over2gb": ("File too large", "Over Telegram's 2 GB limit.", None, False),
+              "send": ("Upload failed", "Telegram rejected the file.", "Try again.", True),
+              "bigfail": ("Upload failed", "The large upload didn't complete.", "Try again.", True),
+              "mtflood": ("Upload failed", "Telegram is limiting large uploads. Try again in %s.", None, True),
+              "bigunavail": ("Upload failed", "Large uploads are unavailable.", "Try again later.", True),
+              "crash": ("Something went wrong", "The download stopped.", "Try again.", True),
+          }
+
+
+          def err_text(key, *args):
+              title, reason, step, _ = ERR[key]
+              body = reason % args if args else reason
+              return "<b>" + title + "</b>\n" + body + ((" " + step) if step else "")
+
+
+          def err_retry(key):
+              return ERR[key][3]
+
+          SENSITIVE = []                       # strings that must never reach the (public) log
+          STATE = {"send_failed": False}       # True when Telegram itself rejected an upload (real failure, not user error)
+          PROXY = {"url": None, "tried": False}
+          BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/124.0.0.0 Safari/537.36")
+          VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm", ".mkv")
+          PHOTO_EXT = (".jpg", ".jpeg", ".png", ".webp")
+          UA = {"User-Agent": "Mozilla/5.0"}
+          PAGE_COOKIES = {}                    # site -> cookies its pages set (sent back on follow-up requests to the same site)
+
+          PRG = ("PRG|%(progress.status)s|%(info.id)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s"
+                 "|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s"
+                 "|%(progress.fragment_index)s|%(progress.fragment_count)s"
+                 "|%(info.format_id)s|%(info.filesize,info.filesize_approx)s|%(info.vcodec)s|%(info.acodec)s")
+
+          # Errors that usually mean "this server's IP is being blocked" (a different connection may help)
+          BLOCK_RE = re.compile(
+              r"403|429|forbidden|blocked|not a bot|sign in to confirm|rate.?limit|too many requests|captcha"
+              r"|network security|login required|log ?in|empty media response|unable to download webpage"
+              r"|\[youtube[^\]]*\].*content isn.?t available",
+              re.I,
+          )
+
+
+          # The site is limiting this address or account (YouTube words it "This content isn't available")
+          RATE_RE = re.compile(r"\[youtube[^\]]*\].*content isn.?t available|rate.?limit|http error 429|too many requests", re.I)
+
+
+          def mt_on():
+              """Large-file (MTProto) upload is configured and not switched off by the user's upload method."""
+              return MT_OK and UP != "b"
+
+
+          def size_limit():
+              """The biggest download that can be delivered. Inline results are a single file, so they are never split."""
+              if not mt_on():
+                  return BOT_LIMIT
+              return MT_LIMIT if IM else SPLIT_MAX
+
+
+          # ---------- Log hygiene (the repository is public) ----------
+          def redact(s):
+              s = str(s)
+              if URL:
+                  s = s.replace(URL, "<url>")
+              for v in SENSITIVE:
+                  s = s.replace(v, "<chat>")
+              s = re.sub(r"https?://\S+", "<url>", s)
+              vid = re.search(r"[?&]v=([\w-]{6,})", URL)
+              if vid:
+                  s = s.replace(vid.group(1), "<id>")
+              s = re.sub(r"(\[[A-Za-z0-9:_+-]+\])\s+[^\s:\[\]]+:", r"\1 <id>:", s)  # "[Instagram] DXyz123:" -> "[Instagram] <id>:"
+              s = re.sub(r"out/\S+", "<file>", s)
+              return s
+
+
+          # ---------- Telegram helpers ----------
+          def tg(method, timeout=60, **data):
+              try:
+                  r = requests.post(API + "/" + method, data=data, timeout=timeout)
+                  return r.json()
+              except Exception as e:
+                  print("telegram call failed:", method, type(e).__name__)
+                  return {"ok": False}
+
+
+          def thread_args():
+              out = {"message_thread_id": THREAD} if THREAD else {}
+              if RP:
+                  out["reply_parameters"] = json.dumps({"message_id": int(RP), "allow_sending_without_reply": True})
+              return out
+
+
+          def notify(text):
+              if IM:   # an inline job uploads into the bot's own vault chat: the inline message is the only thing the user sees
+                  print("note skipped (inline job)")
+                  return
+              tg("sendMessage", chat_id=CHAT, text=text, parse_mode="HTML", **thread_args())
+
+
+          # ---------- Live status message (progress bar) ----------
+          def fmt_bytes(n):
+              n = float(n)
+              if n >= 1024 ** 3:
+                  return "%.2f GB" % (n / 1024 ** 3)
+              if n >= MB:
+                  return "%.1f MB" % (n / MB)
+              if n >= 1024:
+                  return "%.0f KB" % (n / 1024)
+              return "%d B" % n
+
+
+          def fmt_eta(s):
+              try:
+                  s = int(s)
+              except (OverflowError, ValueError):   # infinity / NaN from a stalled transfer
+                  return "--"
+              s = max(0, min(s, 99 * 3600))
+              if s < 3600:
+                  return "%d:%02d" % (s // 60, s % 60)
+              return "%d:%02d:%02d" % (s // 3600, (s % 3600) // 60, s % 60)
+
+
+          def bar(frac, width=15):
+              f = max(0.0, min(1.0, frac))
+              n = int(math.ceil(f * width - 1e-9)) if f >= 1 else min(width - 1, int(math.ceil(f * width - 1e-9)))   # full only at 100%
+              return "\u25b0" * n + "\u25b1" * (width - n)
+
+
+          class Smooth:
+              """Exponential moving average, so that speed and ETA do not jump around between two updates."""
+              def __init__(self, alpha=0.3):
+                  self.v, self.a = None, alpha
+
+              def feed(self, x):
+                  if x is None or x <= 0:
+                      return self.v
+                  self.v = x if self.v is None else self.v * (1 - self.a) + x * self.a
+                  return self.v
+
+
+          def render(stage, done=None, total=None, speed=None, eta=None, frac=None, approx=False):
+              """Title and percent, the bar, the sizes, then speed and time left."""
+              if frac is None and done is not None and total:
+                  frac = done / total
+              head = "<b>%s</b>" % stage
+              lines = [head]
+              if frac is not None:
+                  frac = max(0.0, min(1.0, frac))
+                  lines = ["%s \u00b7 %d%%" % (head, int(frac * 100)), bar(frac)]
+              if done is not None and total:
+                  lines.append("%s / %s%s" % (fmt_bytes(done), "~" if approx else "", fmt_bytes(total)))
+              elif done is not None:
+                  lines.append(fmt_bytes(done))
+              info = []
+              if speed:
+                  info.append(fmt_bytes(speed) + "/s")
+              if eta is not None:
+                  info.append(fmt_eta(eta) + " " + T["left"])
+              if info:
+                  lines.append(" \u00b7 ".join(info))
+              return "\n".join(lines)
+
+
+          class SizePlan:
+              """The total is worked out once, before the download, the same way the quality menu does it (fmt_size) for every
+              file of an item (video and audio), so it does not change while the bar moves. Progress is each file's own share of
+              that total."""
+              def __init__(self):
+                  self.items = {}
+
+              def add(self, info):
+                  self.items[str(info.get("id"))] = {"info": info, "files": [info], "got": {}}
+
+              def add_files(self, files):
+                  if self.items and isinstance(files, list) and files:
+                      list(self.items.values())[-1]["files"] = files
+
+              def feed(self, item, fmt, frac):
+                  """Returns (done, total, is it approximate), or None when a size is unknown."""
+                  it = self.items.get(item)
+                  if not it:
+                      return None
+                  dur = it["info"].get("duration") or 0
+                  sizes = {str(f.get("format_id")): fmt_size(f, dur) for f in it["files"]}
+                  if fmt not in sizes or not all(sizes.values()):
+                      return None
+                  it["got"][fmt] = max(it["got"].get(fmt, 0.0), frac or 0.0)   # never backwards
+                  total = sum(sizes.values())
+                  done = sum(n * it["got"].get(k, 0.0) for k, n in sizes.items())
+                  return int(done), total, not all(f.get("filesize") for f in it["files"])
+
+
+          def kb(buttons):
+              return json.dumps({"inline_keyboard": [buttons]})
+
+
+          EMPTY_KB = json.dumps({"inline_keyboard": []})
+
+
+          def cancel_kb():
+              return kb([{"text": "Cancel", "callback_data": "x:" + JOB_ID, "style": "danger"}]) if (CB and JOB_ID and not NB) else None
+
+
+          def retry_kb():
+              return kb([{"text": "Retry", "callback_data": "r:" + JOB_ID, "style": "primary"}]) if (CB and JOB_ID and not NB) else None
+
+
+          def status_target():
+              """Where the progress text lives: a message in the chat, or an inline message."""
+              return {"inline_message_id": IM} if IM else {"chat_id": CHAT, "message_id": STATUS}
+
+
+          class Status:
+              def __init__(self):
+                  self.last_t = 0.0
+                  self.last_text = ""
+                  self.block_until = 0.0
+                  self.dead = False
+                  self.frozen = False          # set when the job is being cancelled: no more progress edits
+                  self.extra = 0.0             # seconds added to the interval after Telegram complained about flooding
+                  self.flood_at = 0.0
+                  self.lock = threading.Lock()
+
+              def set(self, text, force=False):
+                  if not (STATUS or IM) or self.dead or self.frozen:
+                      return
+                  with self.lock:
+                      now = time.time()
+                      if text == self.last_text or now < self.block_until:
+                          return
+                      if not force and now - self.last_t < PROG_INT + self.extra:
+                          return
+                      extra = {}
+                      k = cancel_kb()
+                      if k:
+                          extra["reply_markup"] = k
+                      r = tg("editMessageText", timeout=15, text=text, parse_mode="HTML", **status_target(), **extra)
+                      if r.get("ok"):
+                          self.last_t, self.last_text = now, text
+                          if self.extra and now - self.flood_at > 45:
+                              self.extra = max(0.0, self.extra - 1.0)   # calm again: speed back up step by step
+                          return
+                      desc = str(r.get("description", ""))
+                      if "not modified" in desc:
+                          self.last_t, self.last_text = now, text
+                      elif r.get("error_code") == 429:
+                          wait = int((r.get("parameters") or {}).get("retry_after", 5))
+                          self.block_until = now + wait + 1
+                          self.extra = min(10.0, self.extra + 2.0)      # slow down a little for a while
+                          self.flood_at = now
+                      elif "not found" in desc.lower() or "MESSAGE_ID_INVALID" in desc:
+                          self.dead = True
+                      else:
+                          print("status edit failed:", desc[:120])
+
+              def finish(self, text, markup=None):
+                  """Final text in the status message (waits out a flood limit); falls back to a new message.
+                  The progress keyboard is always replaced: by `markup` (for example Retry) or by nothing."""
+                  if (STATUS or IM) and not self.dead:
+                      wait = self.block_until - time.time()
+                      if 0 < wait <= 15:
+                          time.sleep(wait)
+                      r = tg("editMessageText", timeout=15, text=text, parse_mode="HTML", reply_markup=markup or EMPTY_KB, **status_target())
+                      if r.get("ok") or "not modified" in str(r.get("description", "")):
+                          return
+                  notify(text)
+
+
+          status = Status()
+          PROBLEMS = []   # (error key, args) for things that could not be sent (reported at the end)
+          DEGRADED = []   # why the result may be incomplete or a substitute: such a result is delivered but never cached
+          RATE_LIMITED = [False]   # the site is limiting this runner's address (or the cookie account)
+          NO_COOKIES = [False]     # set for the one attempt that runs without cookies
+
+
+          def degraded(why):
+              if why not in DEGRADED:
+                  DEGRADED.append(why)
+                  print("result will not be cached:", why)
+          SENT_IDS = []   # Telegram message ids of everything delivered, in order (used for the duplicate cache)
+          PART_BY_MSG = {}  # message id -> "Part 1/3"
+          FID_BY_MSG = {}  # message id -> Bot API file_id record {"t": kind, "i": file_id, ...}: lets inline mode reuse the file
+
+
+          def fid_of(msg):
+              """The Bot API file_id of the media in a sent message: {"t": kind, "i": file_id, "s": size, "d": seconds, "w", "h"}."""
+              for key, kind in (("animation", "animation"), ("video", "video"), ("audio", "audio"), ("photo", "photo"), ("document", "document")):
+                  v = msg.get(key)
+                  if key == "photo":
+                      v = v[-1] if isinstance(v, list) and v else None   # the biggest size
+                  if not isinstance(v, dict) or not v.get("file_id"):
+                      continue
+                  rec = {"t": kind, "i": str(v["file_id"])}
+                  for src, dst in (("file_size", "s"), ("duration", "d"), ("width", "w"), ("height", "h")):
+                      if isinstance(v.get(src), int):
+                          rec[dst] = v[src]
+                  if msg.get("media_group_id"):
+                      rec["g"] = str(msg["media_group_id"])
+                  return rec
+              return None
+
+
+          def note_fid(msg):
+              try:
+                  rec = fid_of(msg)
+                  if rec:
+                      FID_BY_MSG[msg["message_id"]] = rec
+              except Exception as e:
+                  print("file_id note failed:", type(e).__name__)
+
+
+          def fid_via_forward(ids):
+              """A file sent over MTProto comes back without a Bot API file_id. Forwarding the message into the vault chat
+              returns a full Message that has it; the forwarded copy is deleted at once. (An inline job already sends into
+              the vault chat.)"""
+              target = CHAT if IM else VAULT
+              for mid in ids:
+                  r = tg("forwardMessage", timeout=60, chat_id=target, from_chat_id=CHAT, message_id=mid, disable_notification="true")
+                  if r.get("ok"):
+                      rec = fid_of(r["result"])
+                      if rec:
+                          FID_BY_MSG[mid] = rec
+                      tg("deleteMessage", chat_id=target, message_id=r["result"]["message_id"])
+                  else:
+                      print("file_id lookup failed:", str(r.get("description", ""))[:80])
+
+
+          def out_fids():
+              return [dict(FID_BY_MSG[i], m=i, **({"p": PART_BY_MSG[i]} if i in PART_BY_MSG else {})) for i in SENT_IDS if i in FID_BY_MSG][:30]
+          REPORTED = [False]
+          MENU_OPTS = []   # qualities shown in the quality menu; the Worker keeps them to show the next menu at once
+          CANCELLED = [False]
+
+
+          def clear_status():
+              if IM:   # the Worker turns the inline message into the media itself
+                  return
+              if STATUS:
+                  tg("deleteMessage", chat_id=CHAT, message_id=STATUS)
+
+
+          def mark_done():
+              """Tell the 'Report unexpected failure' step that the user was already informed."""
+              try:
+                  open(DONE, "w").close()
+              except OSError:
+                  pass
+
+
+          # ---------- Worker callbacks (heartbeat / cancel / result / cookies) ----------
+          def cb_call(op, timeout=12, tries=2, **data):
+              """Talk to the Worker. Returns the JSON answer or None. Silent when the job has no callback address."""
+              if not (CB and JOB_ID and JOB_TOKEN) or (NB and op != "ck"):
+                  return None
+              body = dict(data, op=op, id=JOB_ID, jt=JOB_TOKEN)
+              if SV:
+                  body["sv"] = True
+              for i in range(tries):
+                  try:
+                      r = requests.post(CB.rstrip("/") + "/cb", json=body, timeout=timeout)
+                      if r.ok:
+                          return r.json()
+                  except Exception as e:
+                      print("callback failed:", op, type(e).__name__)
+                  if i + 1 < tries:
+                      time.sleep(1.5)
+              return None
+
+
+          def report_done(ok, retryable=False, cancelled=False, reason=""):
+              """Tell the Worker how the job ended (frees the queue slot, fills the duplicate cache). Sent once."""
+              if REPORTED[0]:
+                  return
+              REPORTED[0] = True
+              cb_call("done", timeout=15, tries=3, ok=bool(ok), retryable=bool(retryable), cancelled=bool(cancelled),
+                      reason=str(reason)[:40], ids=SENT_IDS[:100], fids=out_fids(), opts=MENU_OPTS, retire=RATE_LIMITED[0])
+
+
+          def kill_children():
+              """SIGKILL every process started by this script (yt-dlp, ffmpeg, the tunnel...)."""
+              me = os.getpid()
+              kids = {}
+              try:
+                  names = os.listdir("/proc")
+              except OSError:
+                  return
+              for name in names:
+                  if not name.isdigit():
+                      continue
+                  try:
+                      with open("/proc/%s/stat" % name) as fh:
+                          raw = fh.read()
+                      ppid = int(raw.rsplit(")", 1)[1].split()[1])
+                  except Exception:
+                      continue
+                  kids.setdefault(ppid, []).append(int(name))
+              stack, victims = [me], []
+              while stack:
+                  for c in kids.get(stack.pop(), []):
+                      victims.append(c)
+                      stack.append(c)
+              for pid in reversed(victims):
+                  try:
+                      os.kill(pid, signal.SIGKILL)
+                  except OSError:
+                      pass
+
+
+          def cancel_now():
+              """The user pressed Cancel: stop everything, remove temp files, tell the user and the Worker."""
+              if CANCELLED[0]:
+                  return
+              CANCELLED[0] = True
+              status.frozen = True
+              kill_children()
+              try:
+                  clear_out()
+              except Exception:
+                  pass
+              try:
+                  status.finish(T["cancelled"])
+              except Exception:
+                  pass
+              report_done(False, cancelled=True, reason="cancelled")
+              mark_done()
+              print("Cancelled by the user.")
+              sys.stdout.flush()
+              os._exit(0)
+
+
+          def leave_quietly():
+              """The Worker says another run owns this job: stop without touching the status message or reporting anything."""
+              print("This job is already handled by another run, leaving.")
+              sys.stdout.flush()
+              status.frozen = True
+              kill_children()
+              try:
+                  clear_out()
+              except Exception:
+                  pass
+              REPORTED[0] = True
+              mark_done()
+              os._exit(0)
+
+
+          def start_heartbeat():
+              """Every few seconds: 'I am alive' + 'has the user asked to cancel?'. The first call is immediate."""
+              if not (CB and JOB_ID and JOB_TOKEN):
+                  return
+              first = cb_call("hb", timeout=10, tries=1, run=os.environ.get("GITHUB_RUN_ID", ""))
+              if first and first.get("dup"):
+                  leave_quietly()
+              if first and first.get("cancel"):
+                  cancel_now()
+
+              def loop():
+                  while True:
+                      time.sleep(HB_EVERY)
+                      r = cb_call("hb", timeout=10, tries=1, run=os.environ.get("GITHUB_RUN_ID", ""))
+                      if r and r.get("dup"):
+                          leave_quietly()
+                      if r and r.get("cancel"):
+                          cancel_now()
+
+              threading.Thread(target=loop, daemon=True).start()
+
+
+          def fail(text, code=0, retry=False):
+              """Report to the user. code=0 for normal user-facing errors (green run), 1 for real infrastructure failures."""
+              print("FAILED:", redact(text).replace("\n", " | "))
+              report_done(False, retryable=retry, reason="failed")
+              status.finish(text, markup=retry_kb() if retry else None)
+              mark_done()
+              sys.exit(code)
+
+
+          def fail_key(key, *args, code=0):
+              fail(err_text(key, *args), code, err_retry(key))
+
+
+          # ---------- Job payload ----------
+          def load_job():
+              global URL, CHAT, THREAD, STATUS, QUALITY, SHOW_SRC, SPOILER, UP, MODE, IM, IMP, GIF, ASK, AUDIO, QCAP
+              global CB, JOB_ID, JOB_TOKEN, ATTEMPT, PROG_INT, HB_EVERY, NB, RP, MT_CONNS, VAULT
+              if JOB:
+                  try:
+                      from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                      key = hashlib.sha256(("dlbot-job-v1|" + TOKEN).encode()).digest()
+                      raw = base64.urlsafe_b64decode(JOB + "=" * (-len(JOB) % 4))
+                      d = json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], None))
+                      URL = str(d.get("u", "")).strip()
+                      CHAT = str(d.get("c", "")).strip()
+                      THREAD = str(d.get("t", "") or "").strip()
+                      STATUS = str(d.get("s", "") or "").strip()
+                      qs = str(d.get("q", "H")).upper() or "H"
+                      QCAP = int(qs[1:]) if re.fullmatch(r"R\d{3,4}", qs) else None
+                      QUALITY = "H" if QCAP else qs[:1]
+                      SHOW_SRC = bool(d.get("n", 1))
+                      SPOILER = bool(d.get("sp", 1))
+                      up = str(d.get("up", "a"))[:1]
+                      UP = up if up in ("a", "b", "m") else "a"
+                      MODE = "link" if d.get("m") == "link" else "download"
+                      IMP = bool(d.get("imp"))
+                      GIF = bool(d.get("gf")) and MODE != "link"
+                      ASK = bool(d.get("ask")) and MODE != "link"
+                      AUDIO = bool(d.get("am")) and MODE != "link"
+                      jid = str(d.get("id", "") or "")
+                      cb = str(d.get("cb", "") or "").strip()
+                      if re.fullmatch(r"[A-Za-z0-9_-]{6,24}", jid) and cb.startswith("https://"):
+                          JOB_ID, CB, JOB_TOKEN = jid, cb, str(d.get("jt", "") or "")
+                      ATTEMPT = int(d.get("at", 0) or 0)
+                      if d.get("mc"):   # set in the bot's admin panel; it wins over the repository variable
+                          MT_CONNS = max(1, min(10, int(d["mc"])))
+                      NB = bool(d.get("nb"))
+                      vc = str(d.get("vc", "") or "")
+                      if re.fullmatch(r"-?\d+", vc):
+                          VAULT = vc
+                          SENSITIVE.append(vc)
+                          print("::add-mask::" + vc)
+                      rp = str(d.get("rp", "") or "")
+                      RP = rp if re.fullmatch(r"\d{1,15}", rp) else ""
+                      im = str(d.get("im", "") or "").strip()
+                      IM = im if re.fullmatch(r"[A-Za-z0-9_=-]{1,200}", im) else ""
+                      PROG_INT = max(4.0, min(30.0, float(d.get("pi", 7) or 7)))
+                      HB_EVERY = max(3.0, min(15.0, float(d.get("hi", 5) or 5)))
+                  except Exception as e:
+                      print("Could not decode the job payload:", type(e).__name__)
+                      sys.exit(1)
+              if QUALITY not in START:
+                  QUALITY = "H"
+              if URL:
+                  print("::add-mask::" + URL)  # keep the link out of public logs
+                  skip = {"status", "reel", "reels", "comments", "video", "videos", "photo", "photos", "shorts", "user", "users"}
+                  for seg in urlparse(URL).path.split("/"):
+                      if len(seg) >= 6 and seg.lower() not in skip:
+                          print("::add-mask::" + seg)  # post ids / shortcodes
+              if CHAT:
+                  for v in {CHAT, CHAT.lstrip("-"), re.sub(r"^-100", "", CHAT)}:
+                      if len(v) >= 5:
+                          SENSITIVE.append(v)
+                          print("::add-mask::" + v)
+              if JOB_TOKEN:
+                  print("::add-mask::" + JOB_TOKEN)
+              if IM:
+                  print("::add-mask::" + IM)
+              if not URL or not re.fullmatch(r"-?\d+", CHAT or ""):
+                  print("Missing or invalid url/chat_id.")
+                  sys.exit(1)
+              if not re.fullmatch(r"\d*", THREAD) or not re.fullmatch(r"\d*", STATUS):
+                  print("Invalid thread_id/status_id.")
+                  sys.exit(1)
+              with open(META, "w") as fh:
+                  json.dump({"chat": CHAT, "status": STATUS, "im": IM, "cb": CB, "id": JOB_ID, "jt": JOB_TOKEN, "nb": NB}, fh)
+
+
+          def parse_cookie_lines(text):
+              """Netscape cookies.txt -> {(domain, path, name): line}. Comment lines other than #HttpOnly_ are dropped."""
+              out = {}
+              for line in str(text).splitlines():
+                  line = line.rstrip("\r\n")
+                  if not line.strip():
+                      continue
+                  if line.startswith("#") and not line.startswith("#HttpOnly_"):
+                      continue
+                  parts = line.split("\t")
+                  if len(parts) != 7:
+                      continue
+                  domain = parts[0].replace("#HttpOnly_", "", 1).lower()
+                  out[(domain, parts[2], parts[5])] = line
+              return out
+
+
+          def setup_cookies():
+              """Cookies help with sites that block datacenter IPs. Two optional sources, merged:
+              the secret YTDLP_COOKIES and the cookies the bot admin manages inside Telegram (the admin ones win)."""
+              base = parse_cookie_lines(os.environ.get("YTDLP_COOKIES", ""))
+              extra = {}
+              r = cb_call("ck", h=host_of(URL), tries=2)
+              if r and r.get("text"):
+                  extra = parse_cookie_lines(r["text"])
+              merged = dict(base)
+              merged.update(extra)
+              if not merged:
+                  return None
+              print("cookies: %d from the secret, %d from the admin panel" % (len(base), len(extra)))
+              with open(COOKIES_FILE, "w") as fh:
+                  fh.write("# Netscape HTTP Cookie File\n")
+                  fh.write("\n".join(merged.values()) + "\n")
+              os.chmod(COOKIES_FILE, 0o600)
+              return COOKIES_FILE
+
+
+          class Caption:
+              """The 'Source' caption goes under the first successfully sent item only."""
+              def __init__(self, text):
+                  self.text = text
+
+              def get(self):
+                  return self.text
+
+              def done(self):
+                  self.text = ""
+
+
+          def source_caption():
+              if not SHOW_SRC:
+                  return ""
+              return '<a href="%s">%s</a>' % (htmllib.escape(URL, quote=True), T["source"])
+
+
+          # ---------- Files ----------
+          def files():
+              result = []
+              for f in sorted(glob.glob("out/*")):
+                  if f.endswith((".part", ".ytdl", ".temp", ".json", ".thumb.jpg")):
+                      continue
+                  if re.search(r"\.f[0-9a-z-]+\.[a-z0-9]+$", f):
+                      continue
+                  result.append(f)
+              return result
+
+
+          def clear_out():
+              for f in glob.glob("out/*") + glob.glob("meta/*"):
+                  try:
+                      os.remove(f)
+                  except OSError:
+                      pass
+
+
+          def ladder():
+              """The heights to try, best first: the exact pick of the quality menu, or the chosen quality and below."""
+              if QCAP:
+                  return [QCAP] + [c for c in LADDER[1:] if c < QCAP]
+              return LADDER[START.get(QUALITY, 0):]
+
+
+          def first_cap():
+              return ladder()[0]
+
+
+          def sort_for(cap):
+              if cap is None:
+                  return "vcodec:h264,res,acodec:aac"
+              return "vcodec:h264,res:%d,acodec:aac" % cap
+
+
+          def num(s):
+              try:
+                  return float(s)
+              except (TypeError, ValueError):
+                  return None
+
+
+          def host_of(u):
+              return (urlparse(u).hostname or "").lower()
+
+
+          def is_youtube(u):
+              h = host_of(u)
+              return h == "youtu.be" or h == "youtube.com" or h.endswith(".youtube.com")
+
+
+          # ---------- Optional free alternative connection (Cloudflare WARP through wireproxy) ----------
+          def ensure_proxy():
+              """Returns a proxy URL or None. Own proxy (secret YTDLP_PROXY) wins; otherwise the free WARP tunnel
+              prepared by the 'Install tools' step is started on first use."""
+              if PROXY["tried"]:
+                  return PROXY["url"]
+              PROXY["tried"] = True
+              own = os.environ.get("YTDLP_PROXY", "").strip()
+              if own:
+                  PROXY["url"] = own
+                  print("proxy: using the configured proxy")
+                  return own
+              wp = os.path.join(TOOLS_DIR, "bin", "wireproxy")
+              conf = os.path.join(TOOLS_DIR, "warp", "wireproxy.conf")
+              if not (os.path.exists(wp) and os.path.exists(conf)):
+                  print("proxy: free tunnel not installed")
+                  return None
+              try:
+                  subprocess.Popen([wp, "-s", "-c", conf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   stdin=subprocess.DEVNULL)
+                  for _ in range(40):
+                      s = socket.socket()
+                      s.settimeout(0.5)
+                      try:
+                          s.connect(("127.0.0.1", 40000))
+                          s.close()
+                          PROXY["url"] = "socks5h://127.0.0.1:40000"
+                          print("proxy: free tunnel is up")
+                          return PROXY["url"]
+                      except OSError:
+                          s.close()
+                          time.sleep(0.5)
+              except Exception as e:
+                  print("proxy: could not start:", type(e).__name__)
+              print("proxy: free tunnel did not start")
+              return None
+
+
+          def proxies_for(use):
+              p = PROXY["url"] if use else None
+              return {"http": p, "https": p} if p else None
+
+
+          # ---------- yt-dlp ----------
+          def base_cmd(target, use_proxy=False, referer=None):
+              cmd = [sys.executable, "-m", "yt_dlp", "--socket-timeout", "30", "--retries", "5",
+                     "--extractor-retries", "3"]
+              if is_youtube(target):
+                  cmd += ["--js-runtimes", "node"]
+              else:
+                  cmd += ["--impersonate", "chrome"]
+              if os.path.exists(COOKIES_FILE) and not NO_COOKIES[0]:
+                  cmd += ["--cookies", COOKIES_FILE]
+              if use_proxy and PROXY["url"]:
+                  cmd += ["--proxy", PROXY["url"]]
+              if referer:
+                  cmd += ["--referer", referer]
+              return cmd
+
+
+          def log_warnings(lines):
+              for w in lines[:6]:
+                  print("yt-dlp:", redact(w)[:250])
+
+
+          def note_rate_limit(err):
+              if RATE_RE.search(err or ""):
+                  RATE_LIMITED[0] = True
+
+
+          def ytdlp(sort, limit, url=None, referer=None, use_proxy=False, prefix=""):
+              """One yt-dlp download run. Returns {"err": last ERROR line, "too_big": bool, "filtered": bool}."""
+              target = url or URL
+              cmd = base_cmd(target, use_proxy, referer) + [
+                  "--restrict-filenames", "--newline", "-N", "8", "--fragment-retries", "5",
+                  "--max-filesize", str(limit),
+                  "--progress-template", "download:" + PRG,
+              ]
+              if AUDIO:
+                  # the sound only, plus what is needed for clean tags and a cover (kept in meta/, away from the media files)
+                  cmd += ["--playlist-items", "1:1", "-f", "ba/b", "--write-info-json", "--write-thumbnail",
+                          "--convert-thumbnails", "jpg", "-o", "out/%s%%(autonumber)s.%%(ext)s" % prefix,
+                          "-o", "infojson:meta/i%(autonumber)s", "-o", "thumbnail:meta/t%(autonumber)s"]
+              else:
+                  cmd += ["--playlist-items", "1:%d" % MAX_ITEMS, "-S", sort, "--merge-output-format", "mp4",
+                          "-o", "out/%s%%(autonumber)s.%%(ext)s" % prefix]
+              if is_youtube(target):
+                  # watch?v=...&list=... is one video, not the whole list
+                  cmd += ["--no-playlist", "--match-filter", "!is_live"]   # no length limit: the size limit is what matters
+              # printed once per item before it is downloaded: what the progress bar's total is made of
+              cmd += ["--no-quiet", "--no-simulate",
+                      "--print", "before_dl:SZ|%(.{id,duration,format_id,filesize,filesize_approx,tbr})j",
+                      "--print", "before_dl:RF|%(requested_formats.:.{format_id,filesize,filesize_approx,tbr})j"]
+              cmd += ["--", target]
+              p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                   text=True, errors="replace", bufsize=1)
+              ids, res = [], {"err": "", "too_big": False, "filtered": False, "total": 0}
+              warnings = []
+              total_items = 0
+              sm, sm_cur, plan = Smooth(), None, SizePlan()
+              for line in p.stdout:
+                  line = line.rstrip("\n")
+                  if line.startswith(("SZ|", "RF|")):
+                      try:
+                          data = json.loads(line[3:])
+                          if line.startswith("SZ|"):
+                              plan.add(data)
+                          else:
+                              plan.add_files(data)
+                      except (ValueError, AttributeError):
+                          pass   # "NA" (a single file) or unreadable: no planned total
+                      continue
+                  if line.startswith("PRG|"):
+                      parts = line.split("|")
+                      if len(parts) == 14:
+                          st, cur = parts[1], parts[2]
+                          if cur not in ids:
+                              ids.append(cur)
+                          done = num(parts[3])
+                          speed, eta = num(parts[6]), num(parts[7])
+                          stream = (cur, parts[10])           # video and audio often come as two files, one after the other
+                          if stream != sm_cur:
+                              sm, sm_cur = Smooth(), stream
+                          speed = sm.feed(speed)
+                          fi, fc = num(parts[8]), num(parts[9])
+                          frag = min(1.0, fi / fc) if (fc and fi is not None) else None
+                          exact = num(parts[4])
+                          if st == "finished":
+                              share = 1.0
+                          elif exact and done is not None:
+                              share = min(1.0, done / exact)
+                          elif frag is not None:
+                              share = frag
+                          else:
+                              size = num(parts[11])
+                              share = min(0.99, done / size) if size and done else None
+                          planned = plan.feed(cur, parts[10], share)
+                          if planned:
+                              done, total, approx = planned
+                          else:
+                              total, approx = exact, False   # no plan: only a size that cannot change is shown
+                          if speed and total and done is not None:
+                              eta = max(0.0, (total - done) / speed)   # ETA from the smoothed speed, not from the last burst
+                          frac = None if total else frag
+                          shown = max(total_items, len(ids))
+                          label = T["download"]
+                          if not planned and not AUDIO and parts[12] == "none":   # one bar per file: say which file
+                              label += " " + T["audio"]
+                          elif not planned and parts[13] == "none":
+                              label += " " + T["video"]
+                          if shown > 1:
+                              label += " (%d/%d)" % (ids.index(cur) + 1, shown)
+                          status.set(render(label, done, total, speed, eta, frac, approx), force=(st == "finished"))
+                      continue
+                  # Nothing from yt-dlp is echoed to the public log: it contains post ids and links.
+                  low = line.lower()
+                  mm = re.match(r"\[download\] Downloading (?:item|video) (\d+) of (\d+)", line)
+                  if mm:
+                      total_items = int(mm.group(2))
+                      res["total"] = total_items
+                  if line.startswith("[Merger]") or line.startswith("[VideoRemuxer]"):
+                      status.set(render(T["merge"]), force=True)
+                  if "larger than max-filesize" in low:
+                      res["too_big"] = True
+                  if "does not pass filter" in low:
+                      res["filtered"] = True
+                  if line.startswith("ERROR"):
+                      res["err"] = line
+                  if line.startswith("WARNING") and line not in warnings:
+                      warnings.append(line)
+              p.wait()
+              print("yt-dlp exit code:", p.returncode, "| too large:", res["too_big"], "| filtered:", res["filtered"])
+              log_warnings(warnings)
+              if res["err"]:
+                  print("yt-dlp:", redact(res["err"])[:300])
+                  note_rate_limit(res["err"])
+              return res
+
+
+          def ytdlp_version():
+              """The installed yt-dlp version. Read from the package metadata (milliseconds); starting yt-dlp just to ask
+              for its version costs a couple of seconds, so that is only the fallback."""
+              try:
+                  import importlib.metadata as md
+                  importlib.invalidate_caches()
+                  return md.version("yt-dlp").strip()
+              except Exception:
+                  pass
+              try:
+                  r = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"], capture_output=True, text=True,
+                                     timeout=60, stdin=subprocess.DEVNULL)
+                  return r.stdout.strip()
+              except Exception:
+                  return ""
+
+
+          def refresh_ytdlp():
+              """Emergency update: the cached yt-dlp may be older than a site change. True if a newer version was installed."""
+              before = ytdlp_version()
+              status.set(render(T["update"]), force=True)
+              try:
+                  subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check", "-U",
+                                  "yt-dlp[default,curl-cffi]"], capture_output=True, timeout=180, stdin=subprocess.DEVNULL)
+              except Exception as e:
+                  print("yt-dlp update failed:", type(e).__name__)
+                  return False
+              after = ytdlp_version()
+              print("yt-dlp:", before, "->", after)
+              return bool(after) and after != before
+
+
+          def run_ladder(limit, use_proxy):
+              """Try qualities from the requested one downwards.
+              Returns (files, last error, {"oversize": bool, "filtered": bool})."""
+              got, err, big_seen = [], "", False
+              for cap in ladder():
+                  clear_out()
+                  r = ytdlp(sort_for(cap), limit, use_proxy=use_proxy)
+                  err = r["err"]
+                  if r["filtered"]:
+                      return [], err, {"oversize": False, "filtered": True}
+                  got = files()
+                  if not r["too_big"] and all(os.path.getsize(f) <= limit for f in got):
+                      if got and err:
+                          degraded("yt-dlp reported an error for part of the post")
+                      return got, err, {"oversize": False, "filtered": False}
+                  big_seen = True
+                  print("File too large at cap", cap, "- trying a lower quality")
+                  status.set(render(T["lower"]), force=True)
+              if got and big_seen:
+                  degraded("an item over the size limit was left out")
+              return got, err, {"oversize": big_seen, "filtered": False}
+
+
+          # ---------- Safe HTTP for the fallbacks (SSRF protection) ----------
+          # Everything the fallbacks fetch comes from third-party pages, so every address (and every redirect hop) must
+          # be a public internet address: never localhost, a private network or the cloud metadata service.
+          MAX_HOPS = 5
+          MAX_PAGE = 8 * MB
+
+
+          def host_is_public(host):
+              host = (host or "").strip("[]")
+              try:
+                  return ipaddress.ip_address(host).is_global
+              except ValueError:
+                  pass
+              try:
+                  infos = socket.getaddrinfo(host, None)
+              except OSError:
+                  return False
+              if not infos:
+                  return False
+              for info in infos:
+                  try:
+                      if not ipaddress.ip_address(info[4][0].split("%")[0]).is_global:
+                          return False
+                  except ValueError:
+                      return False
+              return True
+
+
+          def safe_url(u):
+              try:
+                  p = urlparse(u)
+                  port = p.port
+              except ValueError:
+                  return False
+              if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+                  return False
+              if port not in (None, 80, 443):
+                  return False
+              return host_is_public(p.hostname)
+
+
+          # Cookies a page set, kept per site so that the next request to the same site (the media file itself) looks like the
+          # same visitor. Many video sites hand out a file link that only works together with the cookie of the page.
+          def base_domain(host):
+              parts = (host or "").lower().strip("[]").split(".")
+              return ".".join(parts[-2:]) if len(parts) >= 2 else (host or "")
+
+
+          def remember_cookies(host, resp):
+              try:
+                  jar = resp.cookies
+                  got = jar.get_dict() if hasattr(jar, "get_dict") else dict(jar.items())
+              except Exception:
+                  return
+              clean = {}
+              for k, v in list(got.items())[:40]:
+                  k, v = str(k), str(v)
+                  if re.fullmatch(r"[!#-+\--:<-~]+", k) and re.fullmatch(r"[!#-+\--:<-~]*", v) and len(v) < 2000:
+                      clean[k] = v
+              if clean:
+                  PAGE_COOKIES.setdefault(base_domain(host), {}).update(clean)
+
+
+          def cookie_header(host):
+              jar = PAGE_COOKIES.get(base_domain(host))
+              return "; ".join("%s=%s" % kv for kv in jar.items()) if jar else ""
+
+
+          def http_get(url, headers=None, timeout=30, proxies=None, stream=False, impersonate=False):
+              """GET that follows redirects by hand and checks each hop. Returns (response, final url) or (None, url).
+              impersonate=True sends the request with a real browser's TLS fingerprint (curl_cffi): sites behind a
+              Cloudflare-like protection refuse plain python requests."""
+              cur = url
+              first_site = base_domain(urlparse(url).hostname or "")
+              for _ in range(MAX_HOPS + 1):
+                  if not safe_url(cur):
+                      print("blocked an address that is not public")
+                      return None, cur
+                  host = urlparse(cur).hostname or ""
+                  hdrs = dict(headers or {})
+                  if base_domain(host) != first_site:   # a caller's cookie never follows a redirect to another site
+                      hdrs = {k: v for k, v in hdrs.items() if k.lower() != "cookie"}
+                  if not any(k.lower() == "cookie" for k in hdrs):
+                      ck = cookie_header(host)
+                      if ck:
+                          hdrs["Cookie"] = ck
+                  if impersonate:
+                      from curl_cffi import requests as cr
+                      kw = dict(impersonate="chrome", timeout=timeout, headers=hdrs, proxies=proxies, allow_redirects=False)
+                      if stream:
+                          kw["stream"] = True
+                      try:
+                          r = cr.get(cur, **kw)
+                      except TypeError:
+                          kw.pop("stream", None)   # an older curl_cffi without streaming: the body is read in one piece
+                          r = cr.get(cur, **kw)
+                  else:
+                      r = requests.get(cur, headers=hdrs, timeout=timeout, proxies=proxies, allow_redirects=False, stream=stream)
+                  remember_cookies(host, r)
+                  loc = r.headers.get("location")
+                  if r.status_code in (301, 302, 303, 307, 308) and loc:
+                      if stream:
+                          r.close()
+                      cur = urljoin(cur, loc)
+                      continue
+                  return r, cur
+              print("too many redirects")
+              return None, cur
+
+
+          # ---------- HTTP helpers for the fallbacks ----------
+          def fetch_file(url, path, label, image_only=False, video=False, referer=None, use_proxy=False):
+              """Stream a URL to disk while updating the progress bar. Returns True on success.
+              A plain request goes first; when the site refuses it (403, a challenge page, a dropped connection) the same
+              download is repeated with a real browser's TLS fingerprint and the cookies the page set."""
+              for impersonate in ((True, False) if IMP else (False, True)):
+                  res = _fetch_once(url, path, label, image_only, video, referer, use_proxy, impersonate)
+                  if res != "retry":
+                      return res is True
+              return False
+
+
+          def _fetch_once(url, path, label, image_only, video, referer, use_proxy, impersonate):
+              """True = saved, False = give up (too big, blocked address...), "retry" = worth trying the browser-like request."""
+              if impersonate:
+                  headers = {"Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"}   # curl_cffi adds the browser's own User-Agent
+              else:
+                  headers = dict(UA)
+              if referer:
+                  headers["Referer"] = referer
+              limit = size_limit()
+              resp = None
+              try:
+                  resp, _ = http_get(url, headers=headers, timeout=60, proxies=proxies_for(use_proxy), stream=True,
+                                     impersonate=impersonate)
+                  if resp is None:
+                      return False
+                  if resp.status_code != 200:
+                      print("download refused: HTTP", resp.status_code, "(browser-like)" if impersonate else "")
+                      return "retry"
+                  ctype = resp.headers.get("content-type", "") or ""
+                  if image_only and not ctype.startswith("image/"):
+                      print("download refused: not an image:", ctype[:40])
+                      return "retry"
+                  if video and ctype.startswith("text/"):
+                      print("download refused: a web page instead of a video")
+                      return "retry"
+                  total = int(resp.headers.get("content-length") or 0) or None
+                  if total and total > limit:
+                      print("download refused: file is over the size limit")
+                      return False
+                  done, t0 = 0, time.time()
+                  with open(path, "wb") as fh:
+                      for chunk in resp.iter_content(1 << 20):
+                          fh.write(chunk)
+                          done += len(chunk)
+                          if done > limit:
+                              print("download stopped: file is over the size limit")
+                              fh.close()
+                              os.remove(path)
+                              return False
+                          sp = done / max(time.time() - t0, 0.001)
+                          status.set(render(label, done, total, sp, ((total - done) / sp) if total else None))
+                  return True
+              except Exception as e:
+                  print("download failed:", type(e).__name__)
+                  try:
+                      os.remove(path)
+                  except OSError:
+                      pass
+                  return "retry"
+              finally:
+                  if resp is not None:
+                      try:
+                          resp.close()
+                      except Exception:
+                          pass
+
+
+          def page_get(url, referer=None, use_proxy=False, impersonate=True, headers=None, timeout=30):
+              """GET a web page. Returns (status code, text, final url). Never raises."""
+              hdrs = {"Accept-Language": "en-US,en;q=0.9"}
+              if referer:
+                  hdrs["Referer"] = referer
+              if headers:
+                  hdrs.update(headers)
+              px = proxies_for(use_proxy)
+              if impersonate:
+                  try:
+                      import curl_cffi  # noqa: F401
+                  except ImportError:
+                      impersonate = False
+              if not impersonate:
+                  hdrs.setdefault("User-Agent", BROWSER_UA)
+              try:
+                  r, final = http_get(url, headers=hdrs, timeout=timeout, proxies=px, impersonate=impersonate)
+                  if r is None:
+                      return 0, "", url
+                  if int(r.headers.get("content-length") or 0) > MAX_PAGE:
+                      return r.status_code, "", final
+                  return r.status_code, r.text[:MAX_PAGE], final
+              except Exception as e:
+                  print("page fetch failed:", type(e).__name__)
+                  return 0, "", url
+
+
+          def json_get(url, use_proxy=False, headers=None):
+              try:
+                  hdrs = {"User-Agent": BROWSER_UA, "Accept": "application/json"}
+                  if headers:
+                      hdrs.update(headers)
+                  r, _ = http_get(url, headers=hdrs, timeout=30, proxies=proxies_for(use_proxy))
+                  if r is not None and r.status_code != 200:
+                      print("json fetch: HTTP", r.status_code, "from", base_domain(host_of(url)))
+                  if r is None or r.status_code != 200 or int(r.headers.get("content-length") or 0) > MAX_PAGE:
+                      return None
+                  return r.json()
+              except Exception as e:
+                  print("json fetch failed:", type(e).__name__)
+                  return None
+
+
+          def jstr(s):
+              """Decode a JSON string body such as https:\\/\\/a.b\\u0026c"""
+              try:
+                  return json.loads('"' + s + '"')
+              except Exception:
+                  return s.replace("\\/", "/").replace("\\u0026", "&")
+
+
+          # ---------- Fallback resolvers: each returns media items ----------
+          # item = {"url": str, "kind": "video" | "photo" | "stream", "audio": optional url, "referer": optional url, "alts": [items]}
+          def twitter_items(use_proxy):
+              host = host_of(URL)
+              m = re.search(r"/status/(\d+)", URL)
+              if not m or not (host in ("x.com", "twitter.com") or host.endswith((".x.com", ".twitter.com"))):
+                  return []
+              tid = m.group(1)
+              found = []
+              d = json_get("https://api.fxtwitter.com/status/" + tid, use_proxy)
+              if d:
+                  media = (d.get("tweet") or {}).get("media") or {}
+                  lst = media.get("all") or (
+                      [dict(v, type="video") for v in (media.get("videos") or [])]
+                      + [dict(p, type="photo") for p in (media.get("photos") or [])]
+                  )
+                  found = [(it.get("url"), it.get("type")) for it in lst if it.get("url")]
+              if not found:
+                  d = json_get("https://api.vxtwitter.com/Twitter/status/" + tid, use_proxy)
+                  if d:
+                      found = [(it.get("url"), "photo" if it.get("type") == "image" else "video")
+                               for it in (d.get("media_extended") or []) if it.get("url")]
+              return [{"url": u, "kind": "photo" if k == "photo" else "video"} for u, k in found[:MAX_ITEMS]]
+
+
+          def pinterest_items(use_proxy):
+              host = host_of(URL)
+              if not (host == "pin.it" or re.search(r"(^|\.)pinterest\.[a-z.]+$", host)):
+                  return []
+              code, page, _ = page_get(URL, use_proxy=use_proxy, impersonate=False, headers={"User-Agent": BROWSER_UA})
+              if code != 200:
+                  return []
+              m = (re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', page, re.I)
+                   or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', page, re.I))
+              if not m:
+                  print("pinterest: no og:image found")
+                  return []
+              img = htmllib.unescape(m.group(1))
+              if not host_of(img).endswith("pinimg.com"):
+                  print("pinterest: unexpected image host")
+                  return []
+              orig = re.sub(r"(pinimg\.com)/[^/]+/", r"\1/originals/", img, count=1)
+              first = {"url": orig, "kind": "photo", "weak": True}   # for a video pin this is only its cover
+              if orig != img:
+                  first["alts"] = [{"url": img, "kind": "photo"}]
+              return [first]
+
+
+          def field_names(obj):
+              """Names and types of the fields of a JSON object, never their values (the log is public)."""
+              if not isinstance(obj, dict):
+                  return type(obj).__name__
+              return ", ".join("%s:%s%s" % (str(k)[:30], type(v).__name__, "[%d]" % len(v) if isinstance(v, list) else "")
+                               for k, v in sorted(obj.items()))[:900]
+
+
+          def tiktok_items(use_proxy):
+              if "tiktok.com" not in host_of(URL):
+                  return []
+              out = []
+              code, page, _ = page_get(URL, use_proxy=use_proxy)
+              m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', page or "", re.S)
+              if code == 200 and m:
+                  try:
+                      data = json.loads(m.group(1))
+                      item = (((data.get("__DEFAULT_SCOPE__") or {}).get("webapp.video-detail") or {})
+                              .get("itemInfo") or {}).get("itemStruct") or {}
+                      for im in ((item.get("imagePost") or {}).get("images") or [])[:MAX_ITEMS]:
+                          print("tiktok page image fields:", field_names(im))
+                          urls = (im.get("imageURL") or {}).get("urlList") or []
+                          if urls:
+                              out.append({"url": urls[0], "kind": "photo", "referer": "https://www.tiktok.com/", "weak": True})
+                  except Exception as e:
+                      print("tiktok page parse failed:", type(e).__name__)
+              # Last resort: a public third-party API (the link is sent to that service). For a photo post it is also asked when
+              # the page had the pictures, to log which fields it has for live photos.
+              d = json_get("https://www.tikwm.com/api/?hd=1&url=" + requests.utils.quote(URL, safe=""), use_proxy)
+              data = (d or {}).get("data") or {}
+              if data.get("images") or out:
+                  print("tiktok api fields:", field_names(data))
+              if out:
+                  print("tiktok: pictures from the page,", len(out))
+                  return out
+              fix = lambda u: ("https://www.tikwm.com" + u) if str(u).startswith("/") else u
+              if data.get("images"):
+                  print("tiktok: pictures from the api,", len(data["images"]))
+                  return [{"url": fix(u), "kind": "photo", "weak": True} for u in data["images"][:MAX_ITEMS]]
+              play = data.get("hdplay") or data.get("play")
+              return [{"url": fix(play), "kind": "video"}] if play else []
+
+
+          # ---------- Instagram (fallback when yt-dlp cannot read a photo post) ----------
+          # Goals: every picture of a swipe post (not just the first), the full uncropped picture (not the square "zoomed"
+          # preview), and videos inside swipe posts. The data comes from, in this order:
+          #   1. the web API, when a logged-in cookie is available (YTDLP_COOKIES secret or the admin panel)
+          #   2. the JSON that the public embed page and the post page carry (shortcode_media / carousel_media)
+          #   3. plain "display_url" strings in the page text
+          #   4. og:image / the embed picture (can be a centre crop: last resort)
+          IG_UA = BROWSER_UA
+          IG_REF = "https://www.instagram.com/"
+          IG_APP_ID = "936619743392459"
+          IG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+          IG_HOST_RE = re.compile(r"cdninstagram|fbcdn|scontent", re.I)
+          IG_CROP_RE = re.compile(r"stp=(?:[^&]*?_)?c\d+(?:\.\d+){3}", re.I)   # a centre crop: the picture would look "zoomed"
+
+
+          def ig_media_id(code):
+              """The numeric media id of a short code (the code is that number written in a 64-letter alphabet)."""
+              if not code or len(code) > 11:
+                  return None
+              n = 0
+              for ch in code:
+                  i = IG_ALPHABET.find(ch)
+                  if i < 0:
+                      return None
+                  n = n * 64 + i
+              return n
+
+
+          def cookie_header_from_file(suffix):
+              """'name=value; ...' of the cookies in COOKIES_FILE that belong to a site ('' when there are none)."""
+              try:
+                  with open(COOKIES_FILE, encoding="utf-8") as fh:
+                      lines = fh.read().splitlines()
+              except OSError:
+                  return ""
+              out, now = {}, time.time()
+              for line in lines:
+                  line = line.replace("#HttpOnly_", "", 1)
+                  if line.startswith("#"):
+                      continue
+                  f = line.split("\t")
+                  if len(f) != 7:
+                      continue
+                  dom = f[0].lstrip(".").lower()
+                  if not (dom == suffix or dom.endswith("." + suffix) or suffix.endswith("." + dom)):
+                      continue
+                  try:
+                      exp = int(f[4])
+                  except ValueError:
+                      exp = 0
+                  if exp and exp < now:
+                      continue
+                  out[f[5]] = f[6]
+              return "; ".join("%s=%s" % kv for kv in out.items())
+
+
+          def clean_js_url(s):
+              """A link taken from escaped page text: https:\\/\\/a.b\\u0026c -> https://a.b&c"""
+              s = re.sub(r"\\+u0026", "&", s)
+              s = re.sub(r"\\+/", "/", s)
+              return htmllib.unescape(s).strip().rstrip("\\")
+
+
+          def ig_image_urls(node):
+              """Links of one picture, best first: biggest uncropped version first, centre crops last."""
+              found = []   # (cropped, -pixels, order, url)
+
+              def push(url, w, h):
+                  if isinstance(url, str) and url.startswith("http"):
+                      found.append((1 if IG_CROP_RE.search(url) else 0, -(int(w or 0) * int(h or 0)), len(found), url))
+
+              for c in (node.get("image_versions2") or {}).get("candidates") or []:
+                  if isinstance(c, dict):
+                      push(c.get("url"), c.get("width"), c.get("height"))
+              for r in node.get("display_resources") or []:
+                  if isinstance(r, dict):
+                      push(r.get("src"), r.get("config_width"), r.get("config_height"))
+              biggest = min([f[1] for f in found] or [0])
+              dim = node.get("dimensions") or {}
+              area = int(dim.get("width") or 0) * int(dim.get("height") or 0)
+              push(node.get("display_url"), 1, max(area, -biggest))   # the full-size link of the post data
+              found.sort()
+              out = []
+              for _, _, _, u in found:
+                  if u not in out:
+                      out.append(u)
+              return out[:3]
+
+
+          def ig_video_url(node):
+              best, area = None, -1
+              for v in node.get("video_versions") or []:
+                  if isinstance(v, dict) and str(v.get("url", "")).startswith("http"):
+                      a = int(v.get("width") or 0) * int(v.get("height") or 0)
+                      if a > area:
+                          best, area = v["url"], a
+              u = node.get("video_url")
+              return best or (u if isinstance(u, str) and u.startswith("http") else None)
+
+
+          IG_NO_VIDEO_URL = [False]   # the post data names a video but gives no link to it
+
+
+          def ig_node_item(node):
+              """One picture or video of a post as a media item (None when the data has no usable link)."""
+              if node.get("is_video") is True or node.get("media_type") == 2 or node.get("video_versions") or node.get("video_url"):
+                  v = ig_video_url(node)
+                  if not v:
+                      IG_NO_VIDEO_URL[0] = True
+                  return {"url": v, "kind": "video", "referer": IG_REF} if v else None
+              urls = ig_image_urls(node)
+              if not urls:
+                  return None
+              item = {"url": urls[0], "kind": "photo", "referer": IG_REF}
+              if len(urls) > 1:
+                  item["alts"] = [{"url": u, "kind": "photo", "referer": IG_REF} for u in urls[1:]]
+              return item
+
+
+          def ig_find_root(obj, code):
+              """The dict of the post itself inside a big JSON document (the one whose short code matches)."""
+              stack, seen = [obj], 0
+              while stack and seen < 300000:
+                  o = stack.pop()
+                  seen += 1
+                  if isinstance(o, dict):
+                      if (o.get("shortcode") == code or o.get("code") == code) and (
+                              o.get("edge_sidecar_to_children") or o.get("carousel_media") or o.get("display_url")
+                              or o.get("image_versions2") or o.get("video_versions") or o.get("video_url")):
+                          return o
+                      stack.extend(o.values())
+                  elif isinstance(o, list):
+                      stack.extend(o)
+              return None
+
+
+          def ig_root_items(root):
+              """All media of a post, in swipe order."""
+              kids = []
+              sc = root.get("edge_sidecar_to_children")
+              if isinstance(sc, dict):
+                  kids = [e.get("node") for e in (sc.get("edges") or []) if isinstance(e, dict)]
+              if not kids and isinstance(root.get("carousel_media"), list):
+                  kids = root["carousel_media"]
+              if not kids:
+                  kids = [root]
+              items = []
+              for k in kids:
+                  it = ig_node_item(k) if isinstance(k, dict) else None
+                  if it:
+                      items.append(it)
+              if len(items) < len(kids):   # a slide or video without a usable link was left out
+                  for it in items:
+                      it["weak"] = True
+              return items[:MAX_ITEMS]
+
+
+          def ig_dig(text, out, depth=0):
+              """Finds "shortcode_media" objects in page text, also when they sit inside (nested) JSON strings."""
+              dec = json.JSONDecoder()
+              for m in re.finditer(r'"(?:xdt_)?shortcode_media"\s*:\s*(?=\{)', text):
+                  try:
+                      obj, _ = dec.raw_decode(text, m.end())
+                      out.append({"shortcode_media": obj})
+                  except ValueError:
+                      pass
+              if depth >= 3:
+                  return
+              for m in re.finditer(r'\\+"(?:xdt_)?shortcode_media\\+"', text):
+                  # inside an escaped JSON string: find the string it belongs to, decode it one level and look again
+                  start = m.start()
+                  while start > 0 and not (text[start - 1] == '"' and (start < 2 or text[start - 2] != "\\")):
+                      start -= 1
+                  lit = re.compile(r'"(?:[^"\\]|\\.)*"').match(text, start - 1) if start > 0 else None
+                  if lit:
+                      try:
+                          inner = json.loads(lit.group(0))
+                      except ValueError:
+                          continue
+                      if isinstance(inner, str) and inner != text:
+                          ig_dig(inner, out, depth + 1)
+                  break
+
+
+          def ig_json_blobs(page):
+              blobs, dec = [], json.JSONDecoder()
+              for m in re.finditer(r'"contextJSON"\s*:\s*("(?:[^"\\]|\\.)*")', page):
+                  try:
+                      blobs.append(json.loads(json.loads(m.group(1))))
+                  except ValueError:
+                      pass
+              for m in re.finditer(r"__additionalDataLoaded\s*\(\s*[^,]+,\s*", page):
+                  try:
+                      obj, _ = dec.raw_decode(page, m.end())
+                      blobs.append(obj)
+                  except ValueError:
+                      pass
+              for m in re.finditer(r'<script[^>]+type=["\']application/json["\'][^>]*>(.*?)</script>', page, re.S):
+                  try:
+                      blobs.append(json.loads(m.group(1)))
+                  except ValueError:
+                      pass
+              ig_dig(page, blobs)
+              return blobs
+
+
+          def ig_items_from_page(page, code):
+              """Structured read of a post page: the longest swipe list found in any of its JSON pieces."""
+              best = []
+              for blob in ig_json_blobs(page):
+                  root = ig_find_root(blob, code)
+                  if root:
+                      items = ig_root_items(root)
+                      if len(items) > len(best):
+                          best = items
+              return best
+
+
+          def ig_regex_items(page):
+              """Plain "display_url" strings of a page (also in escaped form), one per distinct picture."""
+              out, seen = [], set()
+              for mm in re.finditer(r'display_url\\*"\s*:\s*\\*"((?:[^"\\]|\\.)*?)(?=\\*")', page):
+                  u = clean_js_url(mm.group(1))
+                  key = urlparse(u).path
+                  if u.startswith("http") and IG_HOST_RE.search(host_of(u)) and key not in seen:
+                      seen.add(key)
+                      out.append({"url": u, "kind": "photo", "referer": IG_REF})
+              out.sort(key=lambda it: 1 if IG_CROP_RE.search(it["url"]) else 0)   # stable: uncropped first, order kept
+              return out[:MAX_ITEMS]
+
+
+          def ig_meta_items(page):
+              """The embed picture and og:image: they work for every public post but can be a centre crop. Each picture is taken
+              once, as its best listed version: uncropped before cropped, then the widest."""
+              best, n = {}, 0   # picture path -> (cropped, -width, order, url)
+
+              def add(u, width=0):
+                  nonlocal n
+                  u = htmllib.unescape(u).strip()
+                  if not (u.startswith("http") and IG_HOST_RE.search(host_of(u))):
+                      return
+                  key, n = urlparse(u).path, n + 1
+                  rank = (1 if IG_CROP_RE.search(u) else 0, -width, n, u)
+                  if key not in best or rank < best[key]:
+                      best[key] = rank
+
+              for tag in re.findall(r'<img[^>]*class="EmbeddedMediaImage"[^>]*>|<img[^>]*(?=class="EmbeddedMediaImage")[^>]*>', page):
+                  for src in re.findall(r'\ssrc="([^"]+)"', tag):
+                      add(src)
+                  for srcset in re.findall(r'\ssrcset="([^"]+)"', tag):
+                      for u, w in re.findall(r"(https?://[^\s,]+)\s+(\d+)w", srcset):
+                          add(u, int(w))
+              for mm in re.finditer(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', page, re.I):
+                  add(mm.group(1))
+              out = []
+              for cropped, _, _, u in sorted(best.values(), key=lambda r: r[2]):
+                  out.append({"url": u, "kind": "photo", "referer": IG_REF})
+                  if cropped:
+                      print("instagram: only a cropped version of a picture was found")
+              return out
+
+
+          def ig_api_items(code, use_proxy):
+              """The web API answer for a post: exact and complete, but it needs a logged-in cookie."""
+              mid = ig_media_id(code)
+              ck = cookie_header_from_file("instagram.com")
+              if not mid or "sessionid=" not in ck:
+                  print("instagram: web api skipped (no session cookie or no post code)")
+                  return []
+              hdrs = {"User-Agent": IG_UA, "X-IG-App-ID": IG_APP_ID, "Cookie": ck, "Accept": "*/*",
+                      "X-Requested-With": "XMLHttpRequest", "Referer": IG_REF}
+              d = json_get("https://www.instagram.com/api/v1/media/%d/info/" % mid, use_proxy, headers=hdrs)
+              for it in (d or {}).get("items") or []:
+                  if isinstance(it, dict):
+                      got = ig_root_items(it)
+                      if got:
+                          return got
+              print("instagram: web api gave no media")
+              return []
+
+
+          def ig_ytdlp_items(use_proxy):
+              """A photo post as yt-dlp sees it. It stops with "There is no video in this post", but when told to ignore the
+              missing formats it still lists the pictures of the post as thumbnails. Only /p/ links: a reel is always a video."""
+              if not re.search(r"/p/[A-Za-z0-9_-]+", URL):
+                  return []
+              try:
+                  r = subprocess.run(base_cmd(URL, use_proxy) + ["-J", "--ignore-no-formats-error", "--playlist-items",
+                                                                 "1:%d" % MAX_ITEMS, "--", URL],
+                                     capture_output=True, text=True, errors="replace", timeout=120, stdin=subprocess.DEVNULL)
+                  data = json.loads(r.stdout)
+                  entries = data.get("entries") if data.get("_type") == "playlist" else [data]
+                  items = []
+                  for e in entries or []:
+                      if not e or e.get("formats") or e.get("url") or e.get("duration"):
+                          return []   # a video (or something unexpected): the page readers handle it
+                      thumbs = [t for t in e.get("thumbnails") or [] if str(t.get("url", "")).startswith("http")]
+                      clean = [t for t in thumbs if not IG_CROP_RE.search(t["url"])]
+                      if not clean:
+                          print("instagram: yt-dlp lists no uncropped picture")
+                          return []
+                      # the biggest; without sizes the last one, which is the best in yt-dlp's order
+                      best = max(reversed(clean), key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
+                      items.append({"url": best["url"], "kind": "photo", "referer": IG_REF})
+                  return items[:MAX_ITEMS]
+              except Exception as e:
+                  print("instagram: yt-dlp picture list failed:", type(e).__name__)
+                  return []
+
+
+          def instagram_items(use_proxy):
+              IG_NO_VIDEO_URL[0] = False
+              items = ig_read_post(use_proxy)
+              if re.search(r"/(?:reel|reels|tv)/", URL):
+                  videos = [x for x in items if x["kind"] != "photo"]
+                  if items and not videos:
+                      print("instagram: only the cover of a video was found, not sending it")
+                  return videos
+              return items
+
+
+          def ig_read_post(use_proxy):
+              if "instagram.com" not in host_of(URL):
+                  return []
+              m = re.search(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", URL)
+              if not m:
+                  return []
+              code = m.group(1)
+              items = ig_api_items(code, use_proxy)
+              if items:
+                  print("instagram: web api,", len(items), "item(s)")
+                  return items
+              items = ig_ytdlp_items(use_proxy)
+              if items:
+                  print("instagram: yt-dlp pictures,", len(items), "item(s)")
+                  return items
+              best, pages, embed = [], [], ""
+              for page_url in ("https://www.instagram.com/p/%s/embed/captioned/" % code, "https://www.instagram.com/p/%s/" % code):
+                  status_code, page, _ = page_get(page_url, use_proxy=use_proxy, impersonate=False,
+                                                  headers={"User-Agent": "facebookexternalhit/1.1"})
+                  if status_code != 200 or not page:
+                      continue
+                  pages.append(page)
+                  if "/embed/" in page_url:
+                      embed = page
+                  got = ig_items_from_page(page, code)
+                  if len(got) > len(best):
+                      best = got
+                  if len(best) >= 2:
+                      break   # a swipe post: the first page already had the whole list
+              if best:
+                  print("instagram: page data,", len(best), "item(s)")
+                  return best
+              if IG_NO_VIDEO_URL[0]:   # the pictures left on the page would be the cover of that video
+                  print("instagram: video without a link, not sending its cover")
+                  return []
+              if embed:   # only the embed page is clean enough for this (the post page also lists other posts)
+                  got = ig_regex_items(embed)
+                  if got:
+                      print("instagram: display_url strings,", len(got), "item(s)")
+                      return [dict(x, weak=True) for x in got]
+              for page in pages:
+                  got = ig_meta_items(page)
+                  if got:
+                      print("instagram: meta image,", len(got), "item(s) (may be cropped)")
+                      return [dict(x, weak=True) for x in got]
+              return []
+
+
+          def reddit_media_from_post(p):
+              if p.get("crosspost_parent_list"):
+                  p = p["crosspost_parent_list"][0]
+              ref = "https://www.reddit.com/"
+              if p.get("is_gallery") and p.get("media_metadata"):
+                  order = [i.get("media_id") for i in ((p.get("gallery_data") or {}).get("items") or [])] or list(p["media_metadata"])
+                  out = []
+                  for mid in order[:MAX_ITEMS]:
+                      md = p["media_metadata"].get(mid) or {}
+                      if md.get("status", "valid") != "valid":
+                          continue
+                      ext = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}.get(md.get("m"), "jpg")
+                      out.append({"url": "https://i.redd.it/%s.%s" % (mid, ext), "kind": "photo", "referer": ref})
+                  return out
+              rv = ((p.get("secure_media") or p.get("media") or {}).get("reddit_video")
+                    or ((p.get("preview") or {}).get("reddit_video_preview")) or {})
+              if rv.get("hls_url"):
+                  return [{"url": rv["hls_url"], "kind": "stream", "referer": ref}]
+              if rv.get("fallback_url"):
+                  return [{"url": rv["fallback_url"], "kind": "video", "referer": ref}]
+              url = p.get("url_overridden_by_dest") or p.get("url") or ""
+              if re.search(r"\.(?:jpe?g|png|gif|webp)(?:\?|$)", url, re.I):
+                  return [{"url": url, "kind": "photo", "referer": ref}]
+              return []
+
+
+          def reddit_items(use_proxy):
+              host = host_of(URL)
+              if not (host == "redd.it" or host.endswith(".redd.it") or host == "reddit.com" or host.endswith(".reddit.com")):
+                  return []
+              path = urlparse(URL).path
+              if host == "v.redd.it":
+                  vid = path.strip("/").split("/")[0]
+                  return [{"url": "https://v.redd.it/%s/HLSPlaylist.m3u8" % vid, "kind": "stream",
+                           "referer": "https://www.reddit.com/"}] if vid else []
+              if host == "i.redd.it":
+                  return [{"url": URL, "kind": "photo", "referer": "https://www.reddit.com/"}]
+              m = re.search(r"/comments/([a-z0-9]+)", path)
+              pid = m.group(1) if m else (path.strip("/") if host == "redd.it" else "")
+              if not re.fullmatch(r"[a-z0-9]{4,10}", pid or ""):
+                  return []
+              for ep in ("https://www.reddit.com/comments/%s.json?raw_json=1&limit=1",
+                         "https://old.reddit.com/comments/%s.json?raw_json=1&limit=1",
+                         "https://api.reddit.com/api/info/?id=t3_%s&raw_json=1"):
+                  d = json_get(ep % pid, use_proxy)
+                  if d is None:
+                      continue
+                  try:
+                      listing = d[0] if isinstance(d, list) else d
+                      post = listing["data"]["children"][0]["data"]
+                      items = reddit_media_from_post(post)
+                      if items:
+                          return items
+                  except Exception as e:
+                      print("reddit parse failed:", type(e).__name__)
+              return []
+
+
+          # KVS ("Kernel Video Sharing") players hide the real file link: the page holds "function/0/https://site/get_file/..."
+          # together with a license code, and the player scrambles the 32-character hash inside the link with it.
+          def kvs_license_token(code):
+              code = code.replace("$", "")
+              values = [int(ch) for ch in code]
+              mod = code.replace("0", "1")
+              center = len(mod) // 2
+              mod = str(4 * abs(int(mod[:center + 1]) - int(mod[center:])))[:center + 1]
+              return [(values[i + o] + int(cur)) % 10 for i, cur in enumerate(mod) for o in range(4)]
+
+
+          def kvs_real_url(u, code):
+              if not u.startswith("function/0/"):
+                  return u
+              parsed = urlparse(u[len("function/0/"):])
+              token = kvs_license_token(code)
+              parts = parsed.path.split("/")
+              size = 32
+              digest = parts[3][:size]
+              order = list(range(size))
+              acc = 0
+              for src in reversed(range(size)):
+                  acc += token[src]
+                  dest = (src + acc) % size
+                  order[src], order[dest] = order[dest], order[src]
+              parts[3] = "".join(digest[i] for i in order) + parts[3][size:]
+              return parsed._replace(path="/".join(parts)).geturl()
+
+
+          def generic_items(use_proxy, url=None, depth=0):
+              """Last resort for sites without a yt-dlp extractor: read the page and look for the video file."""
+              target = url or URL
+              code, page, final = page_get(target, referer=(URL if depth else None), use_proxy=use_proxy)
+              print("page scan: status", code, "| size", len(page or ""), "| depth", depth)
+              if code == 429 and depth == 0:
+                  RATE_LIMITED[0] = True
+              if code != 200 or not page:
+                  return []
+              base = final or target
+              cands = []
+              height = {}   # candidate link -> height the page announces for it (KVS: video_alt_url_text: '720p')
+              lic = re.search(r"""license_code\s*[:=]\s*["'](\$[0-9]+)["']""", page)
+              lic = lic.group(1) if lic else ""
+
+              def add(u, q=0):
+                  u = htmllib.unescape(u).replace("\\/", "/").replace("\\u0026", "&").strip().rstrip("\\")
+                  variants = [u]
+                  if u.startswith("function/"):
+                      variants = []
+                      if lic:
+                          try:
+                              variants.append(kvs_real_url(u, lic))
+                          except Exception as e:
+                              print("kvs decode failed:", type(e).__name__)
+                      i = u.find("http")
+                      if i >= 0:
+                          variants.append(u[i:])   # without the scrambling: some sites accept it as it is
+                  for v in variants:
+                      v = urljoin(base, v)
+                      if v.startswith("http") and re.search(r"\.(?:mp4|m3u8|webm|mov)(?:[/?#]|$)", v, re.I) and v not in cands:
+                          cands.append(v)
+                          if q:
+                              height[v] = q
+
+              labels = {}
+              for mm in re.finditer(r"""(video_(?:alt_)?url\d*)_text["']?\s*[:=]\s*["'](\d{3,4})p?["']""", page, re.I):
+                  labels[mm.group(1).lower()] = int(mm.group(2))
+              for mm in re.finditer(r"""["']?(video_url|video_alt_url\d*)["']?\s*[:=]\s*["']([^"']+)["']""", page, re.I):
+                  add(mm.group(2), labels.get(mm.group(1).lower(), 0))
+
+              patterns = [
+                  r'<meta[^>]+property=["\']og:video(?::secure_url|:url)?["\'][^>]+content=["\']([^"\']+)',
+                  r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:video(?::secure_url|:url)?["\']',
+                  r'<source[^>]+src=["\']([^"\']+)["\']',
+                  r'<video[^>]+src=["\']([^"\']+)["\']',
+                  r'"contentUrl"\s*:\s*"([^"]+)"',
+                  r'''["']?(?:video_url|videoUrl|video_alt_url\d*|file|src|source|hls|hlsUrl|mp4)["']?\s*[:=]\s*["']([^"']+)["']''',
+                  r'https?:\\?/\\?/[^"\'\s<>]+?\.(?:mp4|m3u8)[^"\'\s<>]*',
+              ]
+              for pat in patterns:
+                  for mm in re.finditer(pat, page, re.I):
+                      add(mm.group(1) if mm.groups() else mm.group(0))
+
+              cap = first_cap()
+
+              def height_of(u):
+                  if u in height:
+                      return height[u]
+                  hint = re.findall(r"(?<![0-9])(2160|1440|1080|720|480|360|240)(?![0-9])", u.lower())
+                  return max(int(h) for h in hint) if hint else 0
+
+              def score(u):
+                  low = u.lower()
+                  s = 0
+                  if re.search(r"preview|trailer|teaser|thumb|sprite|/ads?/|promo", low):
+                      s -= 1000
+                  s += 50 if ".m3u8" in low else 100
+                  h = height_of(u)
+                  s += h // 10
+                  if cap and h > cap:
+                      s -= 300   # the user asked for a lower quality: stay under it when the page offers that
+                  return -s
+
+              cands.sort(key=score)
+              here = base_domain(host_of(target))
+              print("page scan: candidates", len(cands), "| same site:", sum(1 for c in cands if base_domain(host_of(c)) == here),
+                    "| license code found:", bool(lic))
+              if cands:
+                  mk = lambda u: {"url": u, "kind": "stream" if ".m3u8" in u.lower() else "video", "referer": target}
+                  items = [mk(u) for u in cands[:5]]
+                  first = items[0]
+                  first["alts"] = items[1:]
+                  for x in items:
+                      if re.search(r"preview|trailer|teaser|thumb|sprite|/ads?/|promo", x["url"], re.I) or is_youtube(URL) or "instagram.com" in host_of(URL):
+                          x["weak"] = True
+                  return [first]
+              if depth == 0:
+                  for mm in re.finditer(r'<iframe[^>]+src=["\']([^"\']+)["\']', page, re.I):
+                      src = urljoin(base, htmllib.unescape(mm.group(1)))
+                      if src.startswith("http") and not re.search(r"doubleclick|googlesyndication|facebook\.com|ads?\.", src, re.I):
+                          res = generic_items(use_proxy, src, depth + 1)
+                          if res:
+                              return res
+              return []
+
+
+          def resolve_fallback(use_proxy):
+              """Site-specific resolvers first, then the generic page reader."""
+              status.set(render(T["scrape"]), force=True)
+              for fn in (twitter_items, pinterest_items, tiktok_items, instagram_items, reddit_items, generic_items):
+                  try:
+                      items = fn(use_proxy)
+                  except Exception as e:
+                      print("resolver", fn.__name__, "failed:", type(e).__name__)
+                      items = []
+                  if items:
+                      print("resolver", fn.__name__, "found", len(items), "item(s)")
+                      return items
+              return []
+
+
+          def mux_av(video, audio, out_path):
+              r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-i", audio, "-c", "copy",
+                                  "-movflags", "+faststart", out_path], capture_output=True, stdin=subprocess.DEVNULL)
+              return r.returncode == 0 and os.path.exists(out_path)
+
+
+          def download_one(it, idx, use_proxy):
+              kind, ref = it.get("kind"), it.get("referer")
+              if kind == "stream":
+                  prefix = "i%03d_" % idx
+                  ytdlp(sort_for(first_cap()), size_limit(), url=it["url"], referer=ref,
+                        use_proxy=use_proxy, prefix=prefix)
+                  return [f for f in files() if os.path.basename(f).startswith(prefix)]
+              ext = os.path.splitext(urlparse(it["url"]).path)[1].lower()
+              if ext not in VIDEO_EXT + PHOTO_EXT + (".gif",):
+                  ext = ".jpg" if kind == "photo" else ".mp4"
+              path = "out/i%03d%s" % (idx, ext)
+              if not fetch_file(it["url"], path, T["download"], image_only=(kind == "photo"), video=(kind == "video"),
+                                referer=ref, use_proxy=use_proxy):
+                  if kind == "video":
+                      # Last resort for a direct video link: yt-dlp downloads it with its own browser impersonation,
+                      # redirect handling and the referer (what a plain request is often refused for).
+                      prefix = "i%03d_" % idx
+                      ytdlp(sort_for(first_cap()), size_limit(), url=it["url"], referer=ref,
+                            use_proxy=use_proxy, prefix=prefix)
+                      return [f for f in files() if os.path.basename(f).startswith(prefix)]
+                  return []
+              if it.get("audio"):
+                  apath = "out/i%03d_audio.m4a" % idx
+                  merged = "out/i%03d_merged.mp4" % idx
+                  if fetch_file(it["audio"], apath, T["download"], referer=ref, use_proxy=use_proxy) and mux_av(path, apath, merged):
+                      os.remove(path)
+                      os.remove(apath)
+                      return [merged]
+                  if os.path.exists(apath):
+                      os.remove(apath)   # the muxing failed: never send the loose audio track as a file
+              return [path]
+
+
+          def download_items(items, use_proxy):
+              out = []
+              for i, it in enumerate(items[:MAX_ITEMS]):
+                  got, used = download_one(it, i, use_proxy), it
+                  for alt in it.get("alts") or []:
+                      if got:
+                          break
+                      got, used = download_one(alt, i, use_proxy), alt
+                  if not got:
+                      degraded("an item could not be downloaded")
+                  elif used.get("weak"):
+                      degraded("last-resort source")
+                  out += got
+              return out
+
+
+          # ---------- Media checks ----------
+          def probe(path):
+              try:
+                  p = subprocess.run(
+                      ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                       "-show_entries", "stream=width,height:format=duration", "-of", "json", path],
+                      capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+                  )
+                  d = json.loads(p.stdout)
+                  st = (d.get("streams") or [{}])[0]
+                  dur = int(float((d.get("format") or {}).get("duration") or 0))
+                  return dur, int(st.get("width") or 0), int(st.get("height") or 0)
+              except Exception:
+                  return 0, 0, 0
+
+
+          def valid_media(path):
+              """Cheap sanity check so that an error page saved as .jpg or an empty file is never sent to Telegram."""
+              try:
+                  size = os.path.getsize(path)
+                  with open(path, "rb") as fh:
+                      head = fh.read(16)
+              except OSError:
+                  return False
+              if size < 200:
+                  return False
+              ext = os.path.splitext(path)[1].lower()
+              if ext in PHOTO_EXT or ext == ".gif":
+                  return (head.startswith((b"\xff\xd8\xff", b"\x89PNG", b"GIF8"))
+                          or (head[:4] == b"RIFF" and head[8:12] == b"WEBP"))
+              if ext in VIDEO_EXT:
+                  if head.lstrip()[:1] in (b"<", b"{"):
+                      return False
+                  return head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip") or head[:4] == b"\x1a\x45\xdf\xa3"
+              return True
+
+
+          def photo_ok(path):
+              """Telegram sends a file as a photo only up to 10 MB, 10000 px (width + height) and a 1:20 aspect ratio."""
+              if os.path.getsize(path) > 10 * MB:
+                  return False
+              _, w, h = probe(path)
+              if not w or not h:
+                  return True   # unknown: let Telegram decide (a failed photo falls back to a document)
+              return (w + h) <= 10000 and max(w, h) <= 20 * min(w, h)
+
+
+          def fmt_size(f, dur):
+              """Approximate size in bytes of one yt-dlp format, or None."""
+              if not isinstance(f, dict):
+                  return None
+              n = f.get("filesize") or f.get("filesize_approx")
+              if not n and f.get("tbr") and dur:
+                  n = f["tbr"] * 1000 / 8 * dur
+              return int(n) if n else None
+
+
+          def fmt_mb(n):
+              return ("%d MB" % max(1, round(n / 1048576))) if n else ""
+
+
+          def probe_info():
+              """What yt-dlp knows about the link (nothing is downloaded). {} when it can't be read or the link has several items."""
+              try:
+                  r = subprocess.run(base_cmd(URL, False, None) + ["-J", "--no-playlist", "--", URL],
+                                     capture_output=True, text=True, errors="replace", timeout=120, stdin=subprocess.DEVNULL)
+                  lines = (r.stderr or "").splitlines()
+                  log_warnings([x for x in lines if x.startswith("WARNING")])
+                  if r.returncode != 0:
+                      err = next((x for x in reversed(lines) if x.startswith("ERROR")), "")
+                      print("quality menu: yt-dlp exit code", r.returncode, "|", redact(err)[:250])
+                  info = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
+              except Exception as e:
+                  print("quality menu: could not read the link:", type(e).__name__)
+                  return {}
+              if isinstance(info, dict) and info.get("entries") is not None:
+                  items = [x for x in info["entries"] if x]
+                  if len(items) != 1:
+                      return {}
+                  info = items[0]
+              return info if isinstance(info, dict) else {}
+
+
+          def quality_options(info):
+              """[(resolution, approximate bytes or None, resolution)], best first: the resolutions that really exist (H.264 ones when there are any,
+              because that is what the bot sends), at most six."""
+              dur = info.get("duration") or 0
+              fm = [f for f in (info.get("formats") or []) if isinstance(f, dict)]
+              vid = [f for f in fm if f.get("vcodec") not in (None, "none") and (f.get("height") or 0) >= 144]
+              h264 = [f for f in vid if str(f.get("vcodec") or "").lower().startswith(("avc", "h264"))]
+              pool = h264 or vid
+              aud = [f for f in fm if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")]
+              best_audio = max(aud, key=lambda f: f.get("abr") or f.get("tbr") or 0, default=None)
+              audio_size = fmt_size(best_audio, dur) or 0
+              def res(f):   # the smaller side: what yt-dlp's "res" sorting compares (a 720x1280 video is "720p")
+                  return min(int(f.get("width") or f["height"]), int(f["height"]))
+
+              out = []
+              for r in sorted({res(f) for f in pool if res(f) >= 144}, reverse=True):
+                  best = max((f for f in pool if res(f) == r), key=lambda f: f.get("tbr") or 0)
+                  size = fmt_size(best, dur)
+                  muxed = best.get("acodec") not in (None, "none")
+                  out.append((r, (size + (0 if muxed else audio_size)) if size else None, r))
+              return out[:6]
+
+
+          def ask_quality():
+              """Quality Control: put the quality buttons in the status message. True when they are up (the job then ends, the pick
+              starts a new one). Anything unusual (nothing to choose, link not readable, message gone) returns False and the
+              download simply goes ahead in the default quality."""
+              if not (CB and JOB_ID and not NB and STATUS and not IM):
+                  return False
+              info = probe_info()
+              if info.get("is_live"):
+                  return False   # no menu for a live stream: the download step says why it is refused
+              opts = quality_options(info)
+              if len(opts) < 2:
+                  print("quality menu: nothing to choose, downloading")
+                  return False
+              rows, row = [], []
+              for h, size, _ in opts:
+                  row.append({"text": "%dp" % h + (" - " + fmt_mb(size) if size else ""), "callback_data": "qp:%s:%d" % (JOB_ID, h)})
+                  if len(row) == 2:
+                      rows.append(row)
+                      row = []
+              if row:
+                  rows.append(row)
+              rows.append([{"text": "Audio only", "callback_data": "qp:%s:a" % JOB_ID, "style": "primary"}])
+              rows.append([{"text": "Cancel", "callback_data": "qx:%s" % JOB_ID, "style": "danger"}])
+              r = tg("editMessageText", timeout=15, text=T["pick"], parse_mode="HTML", reply_markup=json.dumps({"inline_keyboard": rows}), **status_target())
+              if r.get("ok"):
+                  status.frozen = True   # no more progress edits over the menu
+                  MENU_OPTS[:] = opts
+                  return True
+              print("quality menu: could not show it:", str(r.get("description", ""))[:100])
+              return False
+
+
+          # ---------- /mp3: clean tags and a cover ----------
+          AUDIO_META = {}   # mp3 path -> {"t": title, "p": performer, "d": seconds, "thumb": small cover jpg or None}
+          NOISE = (r"official|lyrics?|lyric video|audio|video|music video|visuali[sz]er|hd|hq|4k|8k|remaster(?:ed)?(?: \d{4})?|"
+                   r"explicit|clip officiel|full song|mv|m/v|video oficial|oficial")
+          TAIL_NOISE = (r"\s+[-\u2013\u2014|]\s*(?:official\s+)?(?:music\s+)?(?:lyrics?(?:\s+video)?|audio|video|visuali[sz]er|video clip)\s*$"
+                        r"|\s*\|\s*(?:official\s+)?(?:music\s+)?(?:lyrics?(?:\s+video)?|audio|video|visuali[sz]er)\s*$")
+
+
+          def strip_noise(t):
+              """'Artist - Song (Official Video) [HD]' -> 'Artist - Song'. Brackets such as (feat. X) or (Remix) are kept."""
+              t = re.sub(r"\s*[\(\[\{][^\)\]\}]*\b(?:%s)\b[^\)\]\}]*[\)\]\}]" % NOISE, "", t, flags=re.I)
+              t = re.sub(TAIL_NOISE, "", t, flags=re.I)
+              return re.sub(r"\s+", " ", t).strip(" -\u2013\u2014|")
+
+
+          def music_tags(info):
+              """(title, performer, album, year) from what yt-dlp knows. YouTube Music and TikTok give real track data; for an ordinary
+              video the title is cleaned and split into 'Artist - Song'."""
+              def s(v):
+                  return str(v).strip() if v else ""
+              artists = info.get("artists")
+              artist = s(info.get("artist")) or (", ".join(str(a) for a in artists if a) if isinstance(artists, list) else "") or s(info.get("creator"))
+              up = re.sub(r"\s*-\s*Topic$", "", s(info.get("uploader") or info.get("channel")))
+              up = re.sub(r"(?i)\s*vevo$", "", up).strip()
+              year = s(info.get("release_year")) or s(info.get("upload_date"))[:4]
+              year = year if re.fullmatch(r"\d{4}", year) else ""
+              track = s(info.get("track"))
+              if track:
+                  title, performer = strip_noise(track), artist or up
+              else:
+                  title, performer = strip_noise(s(info.get("title"))), artist
+                  m = re.match(r"^(.{1,80}?)\s[-\u2013\u2014]\s(.+)$", title)
+                  if m and (not performer or m.group(1).strip().lower() == performer.lower()):
+                      performer, title = m.group(1).strip(), m.group(2).strip()
+                  if not performer:
+                      performer = up
+              return (title or "Audio")[:100], performer[:100], s(info.get("album"))[:100], year
+
+
+          def meta_for(path):
+              """(info, cover jpg) that yt-dlp saved for this download in meta/, or ({}, None)."""
+              m = re.search(r"(\d{5})\.[A-Za-z0-9]+$", os.path.basename(path))
+              if not m:
+                  return {}, None
+              n, info, cover = m.group(1), {}, None
+              try:
+                  with open("meta/i%s.info.json" % n, encoding="utf-8") as fh:
+                      info = json.load(fh)
+              except Exception:
+                  pass
+              for ext in ("jpg", "jpeg", "png", "webp"):
+                  if os.path.exists("meta/t%s.%s" % (n, ext)):
+                      cover = "meta/t%s.%s" % (n, ext)
+                      break
+              return (info if isinstance(info, dict) else {}), cover
+
+
+          def make_cover(src):
+              """(600 px square for the tags, 320 px square under 200 KB for Telegram), centre-cropped from the video thumbnail."""
+              os.makedirs("meta", exist_ok=True)
+              big, small = "meta/cover.jpg", "meta/cover_small.jpg"
+              for dst, size, q in ((big, 600, "3"), (small, 320, "5")):
+                  try:
+                      r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-vf",
+                                          "crop='min(iw,ih)':'min(iw,ih)',scale=%d:%d" % (size, size), "-frames:v", "1", "-q:v", q, dst],
+                                         capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+                      if r.returncode != 0 or not os.path.exists(dst):
+                          return None, None
+                  except Exception:
+                      return None, None
+              return big, (small if os.path.getsize(small) <= 190 * 1024 else None)
+
+
+          def to_mp3(path):
+              """The sound of a download as an mp3 with clean title/artist tags and the cover. Returns the path to send; on any problem
+              the downloaded file is returned as it is."""
+              info, thumb = meta_for(path)
+              title, performer, album, year = music_tags(info)
+              big, small = make_cover(thumb) if thumb else (None, None)
+              name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", ("%s - %s" % (performer, title)) if performer else title).strip()[:100] or "audio"
+              out, i = "out/%s.mp3" % name, 1
+              while os.path.exists(out):
+                  i += 1
+                  out = "out/%s (%d).mp3" % (name, i)
+              cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", path] + (["-i", big] if big else [])
+              cmd += ["-map", "0:a:0"] + (["-map", "1:v:0"] if big else []) + ["-map_metadata", "-1", "-c:a", "libmp3lame", "-q:a", "2"]
+              if big:
+                  cmd += ["-c:v", "copy", "-id3v2_version", "3", "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)"]
+              for k, v in (("title", title), ("artist", performer), ("album", album), ("date", year)):
+                  if v:
+                      cmd += ["-metadata", "%s=%s" % (k, v)]
+              try:
+                  r = subprocess.run(cmd + [out], capture_output=True, timeout=1800, stdin=subprocess.DEVNULL)
+                  if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+                      os.remove(path)
+                      dur = probe(out)[0]
+                      AUDIO_META[out] = {"t": title, "p": performer, "d": dur, "thumb": small}
+                      print("mp3: tags %s, cover %s" % ("from track data" if info.get("track") else "from the title", "yes" if big else "no"))
+                      return out
+                  print("mp3: conversion failed, sending the audio as it is:", redact(r.stderr.decode("utf-8", "replace"))[:200])
+              except Exception as e:
+                  print("mp3: conversion failed, sending the audio as it is:", type(e).__name__)
+              try:
+                  os.remove(out)
+              except OSError:
+                  pass
+              return path
+
+
+          GIF_FILES = set()   # files that go out as a Telegram GIF
+
+
+          def video_codec(path):
+              """(codec, pixel format) of the first video stream, or ("", "")."""
+              try:
+                  r = subprocess.run(
+                      ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt",
+                       "-of", "csv=p=0", path],
+                      capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                  )
+                  parts = r.stdout.strip().split(",")
+                  return parts[0], (parts[1] if len(parts) > 1 else "")
+              except Exception:
+                  return "", ""
+
+
+          def to_gif(path):
+              """Telegram shows a GIF as a silent, looping video: H.264 in an mp4 without sound. Makes that file (the video is
+              copied when it already is H.264, otherwise it is re-encoded) and returns its path. On any problem the original
+              video is returned and goes out as a normal video."""
+              ext = os.path.splitext(path)[1].lower()
+              if ext not in VIDEO_EXT:
+                  return path   # photos and real .gif files are sent as they are
+              out = os.path.splitext(path)[0] + ".gif.mp4"
+              codec, pix = video_codec(path)
+              if codec == "h264" and pix == "yuv420p" and ext in (".mp4", ".m4v", ".mov"):
+                  vcodec = ["-c:v", "copy"]
+              else:
+                  vcodec = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]
+              try:
+                  r = subprocess.run(
+                      ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-map", "0:v:0"] + vcodec +
+                      ["-an", "-movflags", "+faststart", "-f", "mp4", out],
+                      capture_output=True, timeout=900, stdin=subprocess.DEVNULL,
+                  )
+                  if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+                      os.remove(path)
+                      GIF_FILES.add(out)
+                      print("gif: made a silent %s file" % ("copy" if vcodec[1] == "copy" else "re-encoded"))
+                      return out
+                  print("gif: conversion failed, sending it as a video:", redact(r.stderr.decode("utf-8", "replace"))[:200])
+              except Exception as e:
+                  print("gif: conversion failed, sending it as a video:", type(e).__name__)
+              try:
+                  os.remove(out)
+              except OSError:
+                  pass
+              return path
+
+
+          def fmt_wait(seconds):
+              """776 -> '13 min', 45 -> '45 s', 3700 -> '1 h 2 min'."""
+              s = max(1, int(math.ceil(float(seconds))))
+              if s < 60:
+                  return "%d s" % s
+              minutes = (s + 59) // 60
+              if minutes < 60:
+                  return "%d min" % minutes
+              h, m = divmod(minutes, 60)
+              return "%d h %d min" % (h, m) if m else "%d h" % h
+
+
+          def flood_seconds(e):
+              """Seconds that Telegram asks us to wait (a Telethon FloodWait or slow-mode error), 0 for any other error."""
+              for err in (e, getattr(e, "__cause__", None)):
+                  if err is not None and type(err).__name__ in ("FloodWaitError", "FloodPremiumWaitError", "SlowModeWaitError", "FloodError"):
+                      try:
+                          return max(1, int(getattr(err, "seconds", 0) or 0))
+                      except (TypeError, ValueError):
+                          return 1
+              return 0
+
+
+          def album_ok(path):
+              if path in GIF_FILES or path in AUDIO_META:
+                  return False   # a GIF or an audio file cannot be part of an album
+              ext = os.path.splitext(path)[1].lower()
+              if ext in VIDEO_EXT:
+                  return True
+              return ext in PHOTO_EXT and photo_ok(path)
+
+
+          # ---------- Bot API upload ----------
+          def api_post(method, data, files=None, timeout=300):
+              """POST to the Bot API and wait out a flood limit (429) up to twice. Returns the parsed answer (ok False on failure)."""
+              for attempt in range(3):
+                  try:
+                      r = requests.post(API + "/" + method, data=data, files=files, timeout=timeout)
+                      j = r.json()
+                  except Exception as e:
+                      print("send error:", method, type(e).__name__)
+                      return {"ok": False}
+                  if j.get("ok"):
+                      return j
+                  if r.status_code == 429 and attempt < 2:
+                      wait = int((j.get("parameters") or {}).get("retry_after", 5))
+                      if wait <= 60:
+                          print("telegram flood limit, waiting", wait, "s")
+                          time.sleep(wait + 1)
+                          for fh in (files or {}).values():
+                              try:
+                                  fh.seek(0)
+                              except Exception:
+                                  pass
+                          continue
+                  print("send failed:", method, r.status_code, redact(str(j)[:300]))
+                  return j
+              return {"ok": False}
+
+
+          def api_send_one(path, caption):
+              """Returns the list of message ids that were created ([] on failure)."""
+              ext = os.path.splitext(path)[1].lower()
+              is_gif = path in GIF_FILES
+              is_audio = path in AUDIO_META
+              caption = with_part(path, caption)
+              if is_gif:
+                  method, field = "sendAnimation", "animation"
+              elif is_audio:
+                  method, field = "sendAudio", "audio"
+              elif ext in VIDEO_EXT:
+                  method, field = "sendVideo", "video"
+              elif ext == ".gif":
+                  method, field = "sendAnimation", "animation"
+              elif ext in PHOTO_EXT and photo_ok(path):
+                  method, field = "sendPhoto", "photo"
+              else:
+                  method, field = "sendDocument", "document"
+              attempts = [(method, field)] + ([("sendVideo", "video")] if is_gif else []) + ([("sendDocument", "document")] if method != "sendDocument" else [])
+              for m, fld in attempts:
+                  data = {"chat_id": CHAT}
+                  data.update(thread_args())
+                  if caption:
+                      data["caption"], data["parse_mode"] = caption, "HTML"
+                  if m in ("sendVideo", "sendPhoto", "sendAnimation") and SPOILER:
+                      data["has_spoiler"] = "true"
+                  if m == "sendAudio":
+                      am = AUDIO_META[path]
+                      if am["t"]:
+                          data["title"] = am["t"]
+                      if am["p"]:
+                          data["performer"] = am["p"]
+                      if am["d"]:
+                          data["duration"] = str(am["d"])
+                  with_meta = m == "sendVideo" or (m == "sendAnimation" and is_gif)
+                  if with_meta:
+                      if m == "sendVideo":
+                          data["supports_streaming"] = "true"
+                      dur, w, h = probe(path)
+                      if dur:
+                          data["duration"] = str(dur)
+                      if w and h:
+                          data["width"], data["height"] = str(w), str(h)
+                  th = AUDIO_META[path]["thumb"] if m == "sendAudio" else (make_thumb(path) if with_meta else None)
+                  thfh = open(th, "rb") if th else None
+                  try:
+                      with open(path, "rb") as fh:
+                          files = {fld: fh}
+                          if thfh:
+                              files["thumb_file"] = thfh
+                              data["thumbnail"] = "attach://thumb_file"
+                          j = api_post(m, data, files, 300)
+                  finally:
+                      if thfh:
+                          thfh.close()
+                  if j.get("ok"):
+                      note_fid(j["result"])
+                      if path in PART_NOTES:
+                          PART_BY_MSG[j["result"]["message_id"]] = PART_NOTES[path]
+                      return [j["result"]["message_id"]]
+              STATE["send_failed"] = True
+              return []
+
+
+          def api_send_album(paths, caption):
+              """One Telegram media group (2 to 10 photos/videos). Returns the message ids in order ([] on failure)."""
+              media, fhs = [], {}
+              try:
+                  for i, p in enumerate(paths):
+                      is_video = os.path.splitext(p)[1].lower() in VIDEO_EXT
+                      item = {"type": "video" if is_video else "photo", "media": "attach://f%d" % i, "has_spoiler": SPOILER}
+                      if is_video:
+                          item["supports_streaming"] = True
+                          dur, w, h = probe(p)
+                          if dur:
+                              item["duration"] = dur
+                          if w and h:
+                              item["width"], item["height"] = w, h
+                          th = make_thumb(p)
+                          if th:
+                              item["thumbnail"] = "attach://t%d" % i
+                              fhs["t%d" % i] = open(th, "rb")
+                      if i == 0 and caption:
+                          item["caption"], item["parse_mode"] = caption, "HTML"
+                      media.append(item)
+                      fhs["f%d" % i] = open(p, "rb")
+                  data = {"chat_id": CHAT, "media": json.dumps(media)}
+                  data.update(thread_args())
+                  j = api_post("sendMediaGroup", data, fhs, 900)
+                  if j.get("ok"):
+                      for m in j["result"]:
+                          note_fid(m)
+                      return [m["message_id"] for m in j["result"]]
+              except Exception as e:
+                  print("album error:", type(e).__name__)
+              finally:
+                  for fh in fhs.values():
+                      fh.close()
+              return []
+
+
+          def goes_mt(path):
+              return os.path.getsize(path) > BOT_LIMIT or (UP == "m" and MT_OK)
+
+
+          def plan_segments(paths):
+              """Split the files (kept in their original order) into things that are sent together:
+              ("album", [paths])  one Telegram media group (2-10 items, photos/videos that fit the Bot API)
+              ("one", path, via_mtproto)  a single file."""
+              segs, cur, cur_size = [], [], 0
+
+              def flush():
+                  nonlocal cur, cur_size
+                  if len(cur) >= 2:
+                      segs.append(("album", cur))
+                  elif cur:
+                      segs.append(("one", cur[0], False))
+                  cur, cur_size = [], 0
+
+              for p in paths:
+                  if goes_mt(p):
+                      flush()
+                      segs.append(("one", p, True))
+                      continue
+                  if not album_ok(p):
+                      flush()
+                      segs.append(("one", p, False))
+                      continue
+                  size = os.path.getsize(p)
+                  if len(cur) >= 10 or (cur and cur_size + size > ALBUM_MAX_TOTAL):
+                      flush()
+                  cur.append(p)
+                  cur_size += size
+              flush()
+              return segs
+
+
+          def upload_label(done, total):
+              return T["upload"] + (" (%d/%d)" % (min(done + 1, total), total) if total > 1 else "")
+
+
+          # ---------- MTProto upload (large files, up to about 2 GB) ----------
+          THUMB_VF = "scale='if(gt(iw,ih),min(320,iw),-2)':'if(gt(iw,ih),-2,min(320,ih))'"   # both sides at most 320 px
+
+
+          def make_thumb(path):
+              """JPEG preview for Telegram. The Bot API wants both sides at most 320 px and the file under 200 KB."""
+              t = path + ".thumb.jpg"
+              for ss in ("1", "0"):
+                  for q in ([], ["-q:v", "15"]):
+                      try:
+                          r = subprocess.run(
+                              ["ffmpeg", "-y", "-loglevel", "error", "-ss", ss, "-i", path,
+                               "-frames:v", "1", "-vf", THUMB_VF] + q + [t],
+                              capture_output=True, timeout=120, stdin=subprocess.DEVNULL,
+                          )
+                          if r.returncode == 0 and os.path.exists(t) and 0 < os.path.getsize(t) <= 190 * 1024:
+                              return t
+                      except Exception:
+                          pass
+              try:
+                  os.remove(t)
+              except OSError:
+                  pass
+              return None
+
+
+          def moov_first(path):
+              """True when an mp4 keeps its index (moov) before the picture data, which is what lets Telegram read the first
+              frame and build the preview. Anything we can't read counts as fine, so such a file is left alone."""
+              try:
+                  total = os.path.getsize(path)
+                  pos = 0
+                  with open(path, "rb") as fh:
+                      for _ in range(64):
+                          fh.seek(pos)
+                          head = fh.read(16)
+                          if len(head) < 8:
+                              return True
+                          size, kind = int.from_bytes(head[:4], "big"), head[4:8]
+                          if size == 1 and len(head) >= 16:
+                              size = int.from_bytes(head[8:16], "big")
+                          elif size == 0:
+                              size = total - pos
+                          if kind == b"moov":
+                              return True
+                          if kind == b"mdat":
+                              return False
+                          if size < 8:
+                              return True
+                          pos += size
+              except Exception:
+                  return True
+              return True
+
+
+          def ensure_faststart(path):
+              """Move the index of an mp4 to the front without re-encoding (fast, no quality loss). On any problem the
+              original file is kept."""
+              if os.path.splitext(path)[1].lower() not in (".mp4", ".m4v", ".mov") or os.path.getsize(path) > 1024 * MB:
+                  return   # not an mp4, or so big that copying it again would cost too much time
+              if moov_first(path):
+                  return
+              tmp = path + ".fs.tmp"
+              try:
+                  r = subprocess.run(
+                      ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmp],
+                      capture_output=True, timeout=600, stdin=subprocess.DEVNULL,
+                  )
+                  if r.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) >= os.path.getsize(path) * 0.9:
+                      os.replace(tmp, path)
+                      print("faststart: index moved to the front")
+                      return
+              except Exception as e:
+                  print("faststart failed:", type(e).__name__)
+              try:
+                  os.remove(tmp)
+              except OSError:
+                  pass
+
+
+          PART_NOTES = {}   # part file -> "Part 1/3", shown in its caption
+
+
+          def with_part(path, caption):
+              return "\n".join(x for x in (PART_NOTES.get(path, ""), caption) if x)
+
+
+          def split_video(path):
+              """Cuts a video into parts without re-encoding, each with its index at the front so that it streams in Telegram.
+              Returns the parts (the original is then removed), or [] when that was not possible."""
+              dur, _, _ = probe(path)
+              size = os.path.getsize(path)
+              if dur <= 0:
+                  return []
+              if shutil.disk_usage(os.path.dirname(path) or ".").free < size * 1.05:
+                  print("split: not enough free disk space")
+                  return []
+              base = os.path.splitext(path)[0]
+              # parts are cut at keyframes, so their sizes vary: if one comes out too big, try once more with smaller parts
+              for target in (SPLIT_PART, SPLIT_PART * 2 // 3):
+                  parts = max(2, math.ceil(size / target))
+                  status.set(render(T["split"] % parts), force=True)
+                  r = subprocess.run(
+                      ["ffmpeg", "-y", "-loglevel", "error", "-i", path, "-map", "0:v:0", "-map", "0:a?",
+                       "-c", "copy", "-f", "segment", "-segment_time", "%.3f" % (dur / parts + 1),
+                       "-segment_format_options", "movflags=+faststart",
+                       "-reset_timestamps", "1", base + "_part%02d.mp4"],
+                      capture_output=True, stdin=subprocess.DEVNULL,
+                  )
+                  out = sorted(glob.glob(glob.escape(base) + "_part*.mp4"))
+                  if r.returncode == 0 and out and all(os.path.getsize(p) <= MT_LIMIT for p in out):
+                      os.remove(path)
+                      return out
+                  print("split: failed or a part is too big")
+                  for p in out:
+                      os.remove(p)
+                  if r.returncode != 0:
+                      break
+              return []
+
+
+          def prepare_big(path):
+              """Files over the MTProto limit are split into parts when they are videos; anything else is refused."""
+              if os.path.getsize(path) <= MT_LIMIT:
+                  return [path]
+              if os.path.splitext(path)[1].lower() not in VIDEO_EXT:
+                  PROBLEMS.append(("over2gb",))
+                  return []
+              pieces = split_video(path)
+              if not pieces:
+                  PROBLEMS.append(("splitfail",))
+                  STATE["send_failed"] = True
+                  return []
+              for i, piece in enumerate(pieces, 1):
+                  PART_NOTES[piece] = T["part"] % (i, len(pieces))
+              status.set(render(T["split"] % len(pieces)), force=True)
+              return pieces
+
+
+          def ensure_telethon():
+              try:
+                  import telethon  # noqa: F401
+                  return True  # normally preinstalled in the cached tools
+              except ImportError:
+                  pass
+              status.set(render(T["prep"]), force=True)
+              subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "telethon>=1.36"],
+                             capture_output=True, stdin=subprocess.DEVNULL)
+              subprocess.run([sys.executable, "-m", "pip", "install", "-q", "cryptg"],
+                             capture_output=True, stdin=subprocess.DEVNULL)
+              importlib.invalidate_caches()
+              try:
+                  import telethon  # noqa: F401
+                  return True
+              except ImportError:
+                  return False
+
+
+          async def resolve_peer(client):
+              from telethon.tl.functions.channels import GetChannelsRequest
+              from telethon.tl.functions.users import GetUsersRequest
+              from telethon.tl.types import InputChannel, InputPeerChannel, InputPeerChat, InputPeerUser, InputUser
+
+              cid = int(CHAT)
+              try:
+                  if cid > 0:
+                      res = await client(GetUsersRequest([InputUser(user_id=cid, access_hash=0)]))
+                      h = getattr(res[0], "access_hash", None) if res else None
+                      if h is None:
+                          raise ValueError("user peer not resolvable")
+                      return InputPeerUser(user_id=cid, access_hash=h)
+                  s = str(cid)
+                  if s.startswith("-100"):
+                      res = await client(GetChannelsRequest([InputChannel(channel_id=int(s[4:]), access_hash=0)]))
+                      c = res.chats[0] if res.chats else None
+                      h = getattr(c, "access_hash", None)
+                      if h is None:
+                          raise ValueError("group peer not resolvable")
+                      return InputPeerChannel(channel_id=c.id, access_hash=h)
+                  return InputPeerChat(chat_id=-cid)  # old-style small group, no access hash needed
+              except Exception as e:
+                  print("peer lookup failed, trying Telethon's own resolver:", type(e).__name__)
+                  return await client.get_input_entity(cid)
+
+
+          async def _sender_call(client, sender, request):
+              fn = getattr(client, "_call", None)
+              if fn is not None:
+                  return await fn(sender, request)
+              return await sender.send(request)
+
+
+          PIPELINE = 2   # upload parts in flight on each connection
+
+
+          async def parallel_upload(client, path, progress):
+              """Telethon uploads a file over ONE connection, which is slow. Here the parts of a big file are sent over
+              several connections at once (to the same data center, same login) and the finished upload is handed to
+              send_file. Returns an InputFileBig, or None when this isn't possible; the caller then uses the normal upload.
+              Uses a few internal Telethon calls, so every failure ends in the normal upload, never in a failed job."""
+              size = os.path.getsize(path)
+              if MT_CONNS < 2 or size < 10 * MB:
+                  return None
+              try:
+                  from telethon.network import MTProtoSender
+                  from telethon.tl.functions.upload import SaveBigFilePartRequest
+                  from telethon.tl.types import InputFileBig
+              except Exception as e:
+                  print("parallel upload unavailable:", type(e).__name__)
+                  return None
+              part_size = 512 * 1024
+              parts = (size + part_size - 1) // part_size
+              if parts > 4000:
+                  return None
+              want = max(2, min(MT_CONNS, size // (6 * MB)))
+              file_id = int.from_bytes(os.urandom(8), "big", signed=True)
+              senders, tasks, fd = [], [], None
+              t0 = time.time()
+              try:
+                  dc = await client._get_dc(client.session.dc_id)
+
+                  async def make():
+                      s = MTProtoSender(client.session.auth_key, loggers=client._log)
+                      kw = {"loggers": client._log, "proxy": getattr(client, "_proxy", None)}
+                      if getattr(client, "_local_addr", None):
+                          kw["local_addr"] = client._local_addr
+                      await s.connect(client._connection(dc.ip_address, dc.port, dc.id, **kw))
+                      return s
+
+                  made = await asyncio.wait_for(asyncio.gather(*[make() for _ in range(want)], return_exceptions=True), 40)
+                  senders = [s for s in made if not isinstance(s, BaseException)]
+                  if len(senders) < 2:
+                      raise RuntimeError("could not open extra connections")
+                  fd = os.open(path, os.O_RDONLY)
+                  sent = [0]
+
+                  # every connection keeps PIPELINE parts on the way, so it does not sit idle waiting for each answer
+                  lanes = len(senders) * PIPELINE
+
+                  async def worker(i, sender):
+                      for idx in range(i, parts, lanes):
+                          data = os.pread(fd, part_size, idx * part_size)
+                          req = SaveBigFilePartRequest(file_id, idx, parts, data)
+                          for attempt in range(4):
+                              try:
+                                  await _sender_call(client, sender, req)
+                                  break
+                              except asyncio.CancelledError:
+                                  raise
+                              except Exception:
+                                  if attempt == 3:
+                                      raise
+                                  await asyncio.sleep(1 + attempt)
+                          sent[0] += len(data)
+                          progress(sent[0], size)
+
+                  tasks = [asyncio.ensure_future(worker(i, senders[i % len(senders)])) for i in range(lanes)]
+                  await asyncio.gather(*tasks)
+                  took = max(time.time() - t0, 0.001)
+                  print("parallel upload: %.1f MB in %.1fs = %.2f MB/s over %d connections"
+                        % (size / MB, took, size / MB / took, len(senders)))
+                  return InputFileBig(file_id, parts, os.path.basename(path))
+              except Exception as e:
+                  print("parallel upload failed, using the normal upload:", type(e).__name__)
+                  for t in tasks:
+                      t.cancel()
+                  if tasks:
+                      await asyncio.gather(*tasks, return_exceptions=True)
+                  return None
+              finally:
+                  if fd is not None:
+                      os.close(fd)
+                  for s in senders:
+                      try:
+                          await s.disconnect()
+                      except Exception:
+                          pass
+
+
+          def telethon_can_spoiler():
+              """Telethon's send_file has no spoiler option. The spoiler flag exists on the media objects of newer Telegram
+              layers, so it is available when those classes have the parameter. Checked before anything is uploaded."""
+              try:
+                  import inspect
+                  from telethon.tl.types import InputMediaUploadedDocument, InputMediaUploadedPhoto
+                  return ("spoiler" in inspect.signature(InputMediaUploadedDocument).parameters
+                          and "spoiler" in inspect.signature(InputMediaUploadedPhoto).parameters)
+              except Exception:
+                  return False
+
+
+          def spoiler_kind(path):
+              """'video' / 'photo' when this file can carry a spoiler over MTProto, else ''.
+              (Telegram has no spoiler for documents, so photos over 10 MB and unusual formats never get one.)"""
+              ext = os.path.splitext(path)[1].lower()
+              if ext in VIDEO_EXT:
+                  return "video"
+              if ext in (".jpg", ".jpeg", ".png") and os.path.getsize(path) <= 10 * MB:
+                  return "photo"
+              return ""
+
+
+          async def build_spoiler_media(client, path, kind, handle, cb):
+              """Builds the same media object send_file would build, with the spoiler flag set, so that it can be passed to
+              send_file as ready-made media. `handle` is the finished upload (or None: then the file is uploaded here)."""
+              import mimetypes
+              from telethon.tl.types import (DocumentAttributeAnimated, DocumentAttributeFilename, DocumentAttributeVideo,
+                                             InputMediaUploadedDocument, InputMediaUploadedPhoto)
+              if handle is None:
+                  handle = await client.upload_file(path, progress_callback=cb)
+              if kind == "photo":
+                  return InputMediaUploadedPhoto(file=handle, spoiler=True)
+              dur, w, h = probe(path)
+              attrs = [DocumentAttributeVideo(duration=dur, w=w, h=h, supports_streaming=True),
+                       DocumentAttributeFilename(file_name=os.path.basename(path))]
+              if path in GIF_FILES:
+                  attrs.append(DocumentAttributeAnimated())
+              thumb_handle = None
+              thumb = make_thumb(path)
+              if thumb:
+                  try:
+                      thumb_handle = await client.upload_file(thumb)
+                  except Exception as e:
+                      print("thumbnail upload failed:", type(e).__name__)
+              return InputMediaUploadedDocument(file=handle, mime_type=mimetypes.guess_type(path)[0] or "video/mp4",
+                                                attributes=attrs, thumb=thumb_handle, spoiler=True)
+
+
+          def safe_to_resend(e):
+              """False only for errors where the message may already have been created (the connection broke or timed out
+              while waiting for Telegram's answer): sending again could then duplicate it. Everything else is either an
+              answer from Telegram that refused the request or a local error before anything was sent."""
+              return not isinstance(e, (OSError, EOFError, asyncio.TimeoutError))
+
+
+          async def mt_send_one(client, peer, path, label, cap):
+              """Send one file over MTProto. Returns the list of created message ids ([] on failure)."""
+              from telethon.tl.types import DocumentAttributeAnimated, DocumentAttributeAudio, DocumentAttributeVideo
+              loop = asyncio.get_running_loop()
+              ext = os.path.splitext(path)[1].lower()
+              kwargs = {}
+              if ext in VIDEO_EXT:
+                  dur, w, h = probe(path)
+                  kwargs["attributes"] = [DocumentAttributeVideo(duration=dur, w=w, h=h, supports_streaming=True)]
+                  if path in GIF_FILES:
+                      kwargs["attributes"].append(DocumentAttributeAnimated())
+                  thumb = make_thumb(path)
+                  if thumb:
+                      kwargs["thumb"] = thumb
+              elif path in AUDIO_META:
+                  am = AUDIO_META[path]
+                  kwargs["attributes"] = [DocumentAttributeAudio(duration=am["d"], title=am["t"] or None, performer=am["p"] or None)]
+                  if am["thumb"]:
+                      kwargs["thumb"] = am["thumb"]
+              elif ext in PHOTO_EXT:
+                  if os.path.getsize(path) > 10 * MB:
+                      kwargs["force_document"] = True
+              elif ext != ".gif":
+                  kwargs["force_document"] = True
+              caption = with_part(path, cap.get())
+              media_kwargs = {}
+              if caption:
+                  kwargs["caption"], kwargs["parse_mode"] = caption, "html"
+                  media_kwargs["caption"], media_kwargs["parse_mode"] = caption, "html"
+              reply_to = int(RP) if RP else (int(THREAD) if THREAD else None)
+              t0, last = time.time(), [0.0]
+
+              def cb(cur, total):
+                  now = time.time()
+                  if now - last[0] < 1.0:
+                      return
+                  last[0] = now
+                  sp = cur / max(now - t0, 0.001)
+                  loop.run_in_executor(None, status.set, render(label, cur, total, sp, ((total - cur) / sp) if sp else None))
+
+              handle = await parallel_upload(client, path, cb)
+
+              # Spoiler: only when it was asked for, is allowed for this kind of file and this Telethon can do it.
+              media = None
+              kind = spoiler_kind(path)
+              if SPOILER and kind:
+                  if not MT_SPOILER:
+                      print("mtproto spoiler: switched off (MT_SPOILER)")
+                  elif not telethon_can_spoiler():
+                      print("mtproto spoiler: this Telethon version has no spoiler flag, sending without it")
+                  else:
+                      try:
+                          media = await build_spoiler_media(client, path, kind, handle, cb)
+                      except Exception as e:
+                          print("mtproto spoiler: could not prepare it (%s), sending without it" % type(e).__name__)
+
+              attempts = []   # (what, what to send, extra arguments); the first one that works wins
+              if media is not None:
+                  attempts.append(("spoiler media", media, dict(media_kwargs)))
+              if handle is not None:
+                  attempts.append(("parallel upload", handle, dict(kwargs, progress_callback=cb)))
+              attempts.append(("normal upload", path, dict(kwargs, progress_callback=cb)))
+
+              msg = None
+              for i, (what, src, extra) in enumerate(attempts):
+                  try:
+                      msg = await client.send_file(peer, src, reply_to=reply_to, **extra)
+                      if what == "spoiler media":
+                          print("mtproto spoiler: applied")
+                      break
+                  except Exception as e:
+                      if i + 1 >= len(attempts) or not safe_to_resend(e):
+                          raise
+                      print("sending with %s failed (%s), trying the next way" % (what, type(e).__name__))
+              if handle is None:
+                  took = max(time.time() - t0, 0.001)
+                  print("mtproto upload: %.1f MB in %.1fs = %.2f MB/s (single connection)"
+                        % (os.path.getsize(path) / MB, took, os.path.getsize(path) / MB / took))
+              return [m.id for m in (msg if isinstance(msg, list) else [msg])]
+
+
+          # ---------- Send everything, in the original order ----------
+          def send_bot_segment(seg, cap):
+              """Returns (files sent, message ids). An album that fails is retried file by file."""
+              if seg[0] == "album":
+                  ids = api_send_album(seg[1], cap.get())
+                  if ids:
+                      cap.done()
+                      return len(seg[1]), ids
+                  n, out = 0, []
+                  for p in seg[1]:
+                      got = api_send_one(p, cap.get())
+                      if got:
+                          cap.done()
+                          n += 1
+                          out += got
+                  return n, out
+              ids = api_send_one(seg[1], cap.get())
+              if ids:
+                  cap.done()
+              return (1 if ids else 0), ids
+
+
+          def send_all(paths, cap):
+              """Returns (sent, attempted). SENT_IDS receives the id of every message that was created, in order."""
+              segs = plan_segments(paths)
+              total = sum(len(s[1]) if s[0] == "album" else 1 for s in segs)
+              sent = 0
+              if not any(s[0] == "one" and s[2] for s in segs):
+                  for seg in segs:
+                      status.set(render(upload_label(sent, total)), force=True)
+                      n, ids = send_bot_segment(seg, cap)
+                      sent += n
+                      SENT_IDS.extend(ids)
+                  return sent, total
+              return asyncio.run(send_all_async(segs, cap, total))
+
+
+          async def send_all_async(segs, cap, total):
+              from telethon import TelegramClient
+              from telethon.sessions import StringSession
+              loop = asyncio.get_running_loop()
+              client = None
+              peer = None
+              sent = 0
+              try:
+                  for seg in segs:
+                      label = upload_label(sent, total)
+                      status.set(render(label), force=True)
+                      if seg[0] == "one" and seg[2]:
+                          try:
+                              if client is None:
+                                  client = TelegramClient(StringSession(), int(API_ID), API_HASH, receive_updates=False)
+                                  await client.start(bot_token=TOKEN)
+                                  peer = await resolve_peer(client)
+                              ids = await mt_send_one(client, peer, seg[1], label, cap)
+                              if seg[1] in PART_NOTES:
+                                  PART_BY_MSG.update((i, PART_NOTES[seg[1]]) for i in ids)
+                              if (IM or VAULT) and ids:   # the cache needs a Bot API file_id
+                                  await loop.run_in_executor(None, fid_via_forward, ids)
+                          except Exception as e:
+                              print("mtproto send failed:", type(e).__name__, redact(str(e))[:300])
+                              STATE["send_failed"] = True
+                              wait = flood_seconds(e)
+                              PROBLEMS.append(("mtflood", fmt_wait(wait)) if wait else ("bigfail",))
+                              continue
+                          cap.done()
+                          sent += 1
+                          SENT_IDS.extend(ids)
+                      else:
+                          n, ids = await loop.run_in_executor(None, send_bot_segment, seg, cap)
+                          sent += n
+                          SENT_IDS.extend(ids)
+              finally:
+                  if client is not None:
+                      try:
+                          await client.disconnect()
+                      except Exception:
+                          pass
+              return sent, total
+
+
+          # ---------- Friendly errors ----------
+          # Order matters: the first matching rule wins. Raw yt-dlp text never reaches the user.
+          ERROR_RULES = [
+              (r"not a bot|sign in to confirm", "verify"),
+              (r"geo.?restrict|in your country|in your region|your location|country", "geo"),
+              (r"429|rate.?limit|\[youtube[^\]]*\].*content isn.?t available|too many requests|try again later|403|forbidden|blocked|network security|captcha", "limited"),
+              (r"certain audiences|available to everyone|private|log ?in|logged|sign ?in|cookies|authenticat|confirm your age|age.?restrict|empty media response|accessible in your browser", "login"),
+              (r"not available|unavailable|removed|deleted|does not exist|no longer|not found|404|410", "gone"),
+              (r"no video|no media|unsupported url|there is no|no formats", "nomedia"),
+          ]
+
+
+          def classify_error(err):
+              """Maps the last yt-dlp error line to a key of ERR."""
+              low = redact(err or "").lower()
+              for pat, key in ERROR_RULES:
+                  if re.search(pat, low):
+                      return key
+              return "unknown"
+
+
+          # ---------- Acquire media (shared by download and link modes) ----------
+          def acquire(limit):
+              """Returns (files, last error, flags). Strategy: yt-dlp, then a different connection when the error looks like
+              an IP block, then an emergency yt-dlp update, then site-specific readers."""
+              got, err, fl = run_ladder(limit, False)
+              if (got and not AUDIO and "tiktok.com" in host_of(URL)
+                      and all(os.path.splitext(f)[1].lower() in (".m4a", ".mp3", ".aac", ".opus", ".ogg") for f in got)):
+                  print("tiktok: only the sound was downloaded, looking for the pictures")
+                  items = tiktok_items(False)
+                  if items:
+                      clear_out()
+                      DEGRADED.clear()
+                      return download_items(items, False), err, fl
+                  degraded("only the sound of a photo post")
+              if got or fl["oversize"] or fl["filtered"]:
+                  return got, err, fl
+              used_proxy = False
+              if BLOCK_RE.search(err or "") or RATE_LIMITED[0]:
+                  if ensure_proxy():
+                      status.set(render(T["proxy"]), force=True)
+                      got, err2, fl = run_ladder(limit, True)
+                      used_proxy = True
+                      err = err2 or err
+                      if got or fl["oversize"] or fl["filtered"]:
+                          return got, err, fl
+              # YouTube can also limit the cookie account: one attempt without cookies
+              if RATE_LIMITED[0] and is_youtube(URL) and os.path.exists(COOKIES_FILE):
+                  print("rate limited: trying without cookies")
+                  NO_COOKIES[0] = True
+                  got, _, fl = run_ladder(limit, used_proxy)
+                  NO_COOKIES[0] = False
+                  if got or fl["oversize"] or fl["filtered"]:
+                      return got, err, fl
+              # a newer yt-dlp does not lift a rate limit
+              if not RATE_LIMITED[0] and "unsupported url" not in (err or "").lower() and refresh_ytdlp():
+                  got, err2, fl = run_ladder(limit, used_proxy)
+                  err = err2 or err
+                  if got or fl["oversize"] or fl["filtered"]:
+                      return got, err, fl
+              items = resolve_fallback(used_proxy)
+              if not items and not used_proxy and (BLOCK_RE.search(err or "") or RATE_LIMITED[0]) and ensure_proxy():
+                  items = resolve_fallback(True)
+                  used_proxy = True
+              if items:
+                  got = download_items(items, used_proxy)
+              return got, err, fl
+
+
+          def ytdlp_links(use_proxy):
+              """Ask yt-dlp for direct media URLs without downloading. Returns (items, error line)."""
+              cmd = base_cmd(URL, use_proxy) + [
+                  "-J", "--playlist-items", "1:%d" % MAX_ITEMS, "-f", "b[protocol^=http]/b/bv*+ba",
+                  "-S", sort_for(first_cap()),
+              ] + (["--no-playlist"] if is_youtube(URL) else []) + ["--", URL]
+              try:
+                  r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=240,
+                                     stdin=subprocess.DEVNULL)
+              except Exception as e:
+                  print("yt-dlp links failed:", type(e).__name__)
+                  return [], ""
+              err = ""
+              log_warnings([x for x in (r.stderr or "").splitlines() if x.startswith("WARNING")])
+              for line in (r.stderr or "").splitlines():
+                  if line.startswith("ERROR"):
+                      err = line
+              if err:
+                  print("yt-dlp:", redact(err)[:300])
+                  note_rate_limit(err)
+              try:
+                  data = json.loads(r.stdout)
+              except Exception:
+                  return [], err
+              entries = data.get("entries") if data.get("_type") == "playlist" else [data]
+              items = []
+              for e in entries or []:
+                  if not e:
+                      continue
+                  fmts = e.get("requested_formats") or []
+                  if fmts and len(fmts) >= 2:
+                      v = next((f for f in fmts if f.get("vcodec") not in (None, "none")), fmts[0])
+                      a = next((f for f in fmts if f.get("acodec") not in (None, "none") and f is not v), None)
+                      if v.get("url"):
+                          items.append({"url": v["url"], "kind": "video", "audio": a.get("url") if a else None})
+                  elif e.get("url"):
+                      proto = str(e.get("protocol", ""))
+                      items.append({"url": e["url"], "kind": "stream" if "m3u8" in proto or "dash" in proto else "video"})
+                  elif fmts:
+                      items.append({"url": fmts[0].get("url"), "kind": "video"})
+              return [i for i in items if i.get("url")][:MAX_ITEMS], err
+
+
+          def format_links(items):
+              blocks, n = [], len(items)
+              for i, it in enumerate(items, 1):
+                  lines = [T["link_one"] if n == 1 else T["link_many"] % (i, n)]
+                  if it.get("audio"):
+                      lines += [T["link_video"] + it["url"], T["link_audio"] + it["audio"]]
+                  else:
+                      lines.append(it["url"])
+                  if "googlevideo.com" in it["url"]:
+                      lines.append(T["link_ip"])
+                  if it.get("kind") == "stream":
+                      lines.append(T["link_stream"])
+                  blocks.append("\n".join(lines)[:4000])
+              blocks.append(T["link_expire"])
+              return blocks
+
+
+          def send_blocks(blocks):
+              chunks, cur = [], ""
+              for b in blocks:
+                  if cur and len(cur) + len(b) + 2 > 3800:
+                      chunks.append(cur)
+                      cur = b
+                  else:
+                      cur = (cur + "\n\n" + b) if cur else b
+              if cur:
+                  chunks.append(cur)
+              ok = True
+              for c in chunks:
+                  r = tg("sendMessage", chat_id=CHAT, text=c,
+                         link_preview_options=json.dumps({"is_disabled": True}), **thread_args())
+                  ok = ok and bool(r.get("ok"))
+              return ok
+
+
+          def run_link():
+              items, err = ytdlp_links(False)
+              used_proxy = False
+              if not items and BLOCK_RE.search(err or "") and ensure_proxy():
+                  status.set(render(T["proxy"]), force=True)
+                  items, err2 = ytdlp_links(True)
+                  used_proxy = True
+                  err = err2 or err
+              if not items:
+                  items = resolve_fallback(used_proxy)
+              if not items:
+                  fail_key(classify_error(err))
+              if not send_blocks(format_links(items)):
+                  STATE["send_failed"] = True
+                  fail_key("send", code=1)
+              clear_status()
+              report_done(True)
+              mark_done()
+              print("Done, links:", len(items))
+
+
+          def run_download():
+              if ASK and not AUDIO and ask_quality():
+                  report_done(True, reason="asked")   # the menu is up; the pick starts a new job in the same message
+                  mark_done()
+                  print("Done: waiting for the quality choice")
+                  return
+              limit = size_limit()
+              got, last_err, fl = acquire(limit)
+              if not got:
+                  if fl["filtered"]:
+                      fail_key("live")
+                  if fl["oversize"]:
+                      fail_key("toobig_botapi" if UP == "b" else "toobig")
+                  fail_key("limited" if RATE_LIMITED[0] else classify_error(last_err))
+
+              cut = len(got) > MAX_ITEMS
+              candidates = [f for f in got[:MAX_ITEMS] if valid_media(f)]
+              if not candidates:
+                  fail_key("nomedia")
+              if AUDIO:
+                  status.set(render(T["convert"]), force=True)
+                  candidates = [to_mp3(f) for f in candidates[:1]]   # the audio of the first item
+              elif GIF:
+                  candidates = [to_gif(f) for f in candidates]
+              for f in candidates:
+                  if f not in GIF_FILES and f not in AUDIO_META:
+                      ensure_faststart(f)
+
+              cap = Caption(source_caption())
+
+              # Files that need the large-file route: refuse them when it isn't available (the rest is still sent).
+              if any(goes_mt(f) for f in candidates):
+                  if not mt_on():
+                      PROBLEMS.append(("toobig_botapi",) if UP == "b" else ("nobig",))
+                      candidates = [f for f in candidates if not goes_mt(f)]
+                  elif not ensure_telethon():
+                      PROBLEMS.append(("bigunavail",))
+                      STATE["send_failed"] = True
+                      candidates = [f for f in candidates if not goes_mt(f)]
+              to_send = []
+              for f in candidates:
+                  to_send += prepare_big(f) if os.path.getsize(f) > MT_LIMIT else [f]
+
+              attempted = len(to_send)
+              sent = 0
+              if to_send:
+                  try:
+                      sent, _ = send_all(to_send, cap)
+                  except Exception as e:
+                      print("sending failed:", type(e).__name__, redact(str(e))[:300])
+                      STATE["send_failed"] = True
+                      wait = flood_seconds(e)
+                      PROBLEMS.append(("mtflood", fmt_wait(wait)) if wait else ("bigfail",))
+
+              if sent == 0:
+                  last = PROBLEMS[-1] if PROBLEMS else ("send",)   # the error key and its values (like the wait time)
+                  fail_key(*last, code=1 if (STATE["send_failed"] or not PROBLEMS) else 0)
+              clean = not PROBLEMS and sent == attempted
+              notes = []
+              if PROBLEMS:
+                  notes.append(err_text(*PROBLEMS[-1]))
+              elif sent < attempted:
+                  notes.append(T["partial"] % (sent, attempted))
+              if cut:
+                  notes.append(T["cut_note"] % MAX_ITEMS)
+              report_done(True, reason="ok" if clean and not DEGRADED else "partial")
+              if notes and not IM:
+                  notify("\n\n".join(notes))
+              clear_status()
+              mark_done()
+              print("Done, sent:", sent)
+
+
+          def main():
+              load_job()
+              if not ALLOWED.match(URL):
+                  # PRIXT jobs may use any site, but only a public one (never localhost, a private network or the metadata service)
+                  if not (IMP and re.match(r"https?://", URL, re.I) and host_is_public(host_of(URL))):
+                      fail_key("unsupported")
+              os.makedirs("out", exist_ok=True)
+              start_heartbeat()
+              setup_cookies()
+              print("yt-dlp version:", ytdlp_version(), "| mode:", MODE, "| upload:", UP, "| spoiler:", SPOILER,
+                    "| mtproto connections:", MT_CONNS, "| mt spoiler:", MT_SPOILER, "| attempt:", ATTEMPT)
+              try:
+                  if MODE == "link":
+                      run_link()
+                  else:
+                      run_download()
+              finally:
+                  clear_out()   # no leftovers (temp files, thumbnails) whatever happened
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except SystemExit:
+                  raise
+              except BaseException:
+                  print("Unexpected error:", redact(traceback.format_exc())[-1500:])
+                  sys.exit(1)
+          PY
+          cat > "$W/report.py" <<'PY'
+          import base64, hashlib, json, os, urllib.parse, urllib.request
+          # The job already told the user what happened -> nothing to add.
+          if os.path.exists("/tmp/dlbot_done"):
+              raise SystemExit
+          m = None
+          p = "/tmp/dlbot_meta.json"
+          if os.path.exists(p):
+              m = json.load(open(p))
+          elif os.environ.get("JOB", "").strip():
+              # Failed before the job was decoded (for example while installing tools): decode it here.
+              try:
+                  from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                  key = hashlib.sha256(("dlbot-job-v1|" + os.environ["BOT_TOKEN"]).encode()).digest()
+                  job = os.environ["JOB"].strip()
+                  raw = base64.urlsafe_b64decode(job + "=" * (-len(job) % 4))
+                  d = json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], None))
+                  m = {"chat": str(d.get("c", "")), "status": str(d.get("s", "") or ""), "im": str(d.get("im", "") or ""),
+                       "cb": str(d.get("cb", "") or ""), "id": str(d.get("id", "") or ""), "jt": str(d.get("jt", "") or ""),
+                       "nb": bool(d.get("nb"))}
+              except Exception:
+                  pass
+          if not m:
+              raise SystemExit
+          cancelled = False
+          if m.get("cb") and m.get("id") and m.get("jt") and not m.get("nb"):
+              # Free the queue slot and learn whether the user had asked to cancel.
+              try:
+                  body = json.dumps({"op": "done", "id": m["id"], "jt": m["jt"], "ok": False, "retryable": True,
+                                     "cancelled": False, "reason": "crash", "ids": []}).encode()
+                  req = urllib.request.Request(m["cb"].rstrip("/") + "/cb", body, {"Content-Type": "application/json"})
+                  cancelled = bool(json.load(urllib.request.urlopen(req, timeout=20)).get("cancelled"))
+              except Exception:
+                  pass
+          if not (m.get("status") or m.get("im")):
+              raise SystemExit
+          retry = bool(m.get("cb") and m.get("id")) and not cancelled and not m.get("nb")
+          text = "<b>Cancelled</b>\nThe download was stopped." if cancelled else (
+              "<b>Something went wrong</b>\nThe download stopped. Try again.")
+          kb = {"inline_keyboard": [[{"text": "Retry", "callback_data": "r:" + m["id"], "style": "primary"}]] if retry else []}
+          where = {"inline_message_id": m["im"]} if m.get("im") else {"chat_id": m["chat"], "message_id": m["status"]}
+          data = urllib.parse.urlencode(dict(where, text=text, parse_mode="HTML", reply_markup=json.dumps(kb))).encode()
+          try:
+              urllib.request.urlopen("https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/editMessageText", data, timeout=20)
+          except Exception:
+              pass
+          PY
+          cat > "$W/sup.py" <<'PY'
+          # Supervisor: runs one download job per child process and, when the Worker asks for it, keeps this runner
+          # alive for a while so the next job starts without waiting for a new GitHub runner.
+          import base64, hashlib, json, os, shutil, signal, subprocess, sys, time
+          import requests
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+          TOKEN = os.environ["BOT_TOKEN"]
+          MAIN = os.environ["DL_MAIN"]          # the download script
+          REPORT = os.environ["DL_REPORT"]      # tells the user when a job died without saying anything
+          DONE, META, COOKIES = "/tmp/dlbot_done", "/tmp/dlbot_meta.json", "/tmp/ytdlp_cookies.txt"
+          JOB_TIMEOUT = float(os.environ.get("DL_JOB_TIMEOUT", 40 * 60))
+          POLL_TIMEOUT = float(os.environ.get("DL_POLL_TIMEOUT", 25))   # the Worker holds a poll for about 15 seconds
+          RETRY_SLEEP = float(os.environ.get("DL_RETRY_SLEEP", 3))
+
+
+          def unseal(sealed):
+              key = hashlib.sha256(("dlbot-job-v1|" + TOKEN).encode()).digest()
+              raw = base64.urlsafe_b64decode(sealed + "=" * (-len(sealed) % 4))
+              return json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], None))
+
+
+          def kill_group(pid):
+              try:
+                  os.killpg(pid, signal.SIGKILL)
+              except (ProcessLookupError, PermissionError, OSError):
+                  pass
+
+
+          def forget(path):
+              try:
+                  os.remove(path)
+              except OSError:
+                  pass
+
+
+          def run_job(sealed, warm=False):
+              """One job in its own process (and process group), so nothing of it can leak into the next one."""
+              for p in (DONE, META, COOKIES):
+                  forget(p)
+              env = dict(os.environ, JOB=sealed)
+              if warm:
+                  env["DL_SUP"] = "1"   # tells the job (and through it the Worker) that this runner can take more jobs
+              rc = 1
+              proc = subprocess.Popen([sys.executable, MAIN], env=env, start_new_session=True)
+              try:
+                  rc = proc.wait(timeout=JOB_TIMEOUT)
+              except subprocess.TimeoutExpired:
+                  print("The job ran too long and was stopped.")
+                  kill_group(proc.pid)
+                  rc = 124
+              finally:
+                  kill_group(proc.pid)   # yt-dlp, ffmpeg, the tunnel...: nothing may outlive its job
+              if not os.path.exists(DONE):
+                  # The job died without telling the user (crash, killed): say so, exactly like the failure step does.
+                  try:
+                      subprocess.run([sys.executable, REPORT], env=env, timeout=90)
+                  except Exception as e:
+                      print("could not report the failure:", type(e).__name__)
+              shutil.rmtree("out", ignore_errors=True)
+              forget(COOKIES)
+              return rc
+
+
+          def ask(cb, op, rid, rt):
+              """Talks to the Worker. Returns the answer, {"exit": True} when the Worker refuses us, or None on a network problem."""
+              try:
+                  r = requests.post(cb.rstrip("/") + "/cb", json={"op": op, "rid": rid, "rt": rt, "run": os.environ.get("GITHUB_RUN_ID", "")},
+                                    timeout=POLL_TIMEOUT)
+                  if r.status_code == 403:
+                      return {"exit": True}
+                  if r.ok:
+                      return r.json()
+              except Exception as e:
+                  print("worker not reachable:", type(e).__name__)
+              return None
+
+
+          def main():
+              sealed = os.environ.get("JOB", "").strip()
+              try:
+                  first = unseal(sealed)
+              except Exception:
+                  first = {}
+              rid, rt, cb = str(first.get("rid", "") or ""), str(first.get("rt", "") or ""), str(first.get("cb", "") or "")
+              try:
+                  keep, life = int(first.get("wk") or 0), int(first.get("wl") or 0)
+              except (TypeError, ValueError):
+                  keep = life = 0
+              warm = bool(rid and rt and cb.startswith("https://") and keep > 0 and life > 0)
+              t_start = time.time()
+              rc = run_job(sealed, warm)
+              if not warm:
+                  sys.exit(rc)     # the classic behaviour: one job, then the runner ends (a real failure keeps its exit code)
+              print("runner stays available for the next job")
+              fails = 0
+              while time.time() - t_start < life:
+                  t0 = time.time()
+                  r = ask(cb, "next", rid, rt)
+                  if r is None:
+                      fails += 1
+                      if fails >= 6:
+                          break
+                      time.sleep(min(10.0, RETRY_SLEEP * fails))
+                      continue
+                  fails = 0
+                  if r.get("exit"):
+                      break
+                  if r.get("job"):
+                      run_job(r["job"], True)
+                      continue
+                  if time.time() - t0 < 1.0:
+                      time.sleep(1.0)   # an immediate "nothing yet": never spin
+              ask(cb, "bye", rid, rt)
+              print("runner finished")
+              sys.exit(0)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+          DL_MAIN="$W/main.py" DL_REPORT="$W/report.py" exec "$TOOLS_DIR/venv/bin/python" "$W/sup.py"
+
+      - name: Report unexpected failure
+        if: failure() || cancelled()
+        timeout-minutes: 2
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          JOB: ${{ inputs.job }}
+        run: |
+          PYBIN="$TOOLS_DIR/venv/bin/python"
+          [ -x "$PYBIN" ] || PYBIN=python3
+          "$PYBIN" - <<'PY'
+          import base64, hashlib, json, os, urllib.parse, urllib.request
+          # The job already told the user what happened -> nothing to add.
+          if os.path.exists("/tmp/dlbot_done"):
+              raise SystemExit
+          m = None
+          p = "/tmp/dlbot_meta.json"
+          if os.path.exists(p):
+              m = json.load(open(p))
+          elif os.environ.get("JOB", "").strip():
+              # Failed before the job was decoded (for example while installing tools): decode it here.
+              try:
+                  from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                  key = hashlib.sha256(("dlbot-job-v1|" + os.environ["BOT_TOKEN"]).encode()).digest()
+                  job = os.environ["JOB"].strip()
+                  raw = base64.urlsafe_b64decode(job + "=" * (-len(job) % 4))
+                  d = json.loads(AESGCM(key).decrypt(raw[:12], raw[12:], None))
+                  m = {"chat": str(d.get("c", "")), "status": str(d.get("s", "") or ""), "im": str(d.get("im", "") or ""),
+                       "cb": str(d.get("cb", "") or ""), "id": str(d.get("id", "") or ""), "jt": str(d.get("jt", "") or ""),
+                       "nb": bool(d.get("nb"))}
+              except Exception:
+                  pass
+          if not m:
+              raise SystemExit
+          cancelled = False
+          if m.get("cb") and m.get("id") and m.get("jt") and not m.get("nb"):
+              # Free the queue slot and learn whether the user had asked to cancel.
+              try:
+                  body = json.dumps({"op": "done", "id": m["id"], "jt": m["jt"], "ok": False, "retryable": True,
+                                     "cancelled": False, "reason": "crash", "ids": []}).encode()
+                  req = urllib.request.Request(m["cb"].rstrip("/") + "/cb", body, {"Content-Type": "application/json"})
+                  cancelled = bool(json.load(urllib.request.urlopen(req, timeout=20)).get("cancelled"))
+              except Exception:
+                  pass
+          if not (m.get("status") or m.get("im")):
+              raise SystemExit
+          retry = bool(m.get("cb") and m.get("id")) and not cancelled and not m.get("nb")
+          text = "<b>Cancelled</b>\nThe download was stopped." if cancelled else (
+              "<b>Something went wrong</b>\nThe download stopped. Try again.")
+          kb = {"inline_keyboard": [[{"text": "Retry", "callback_data": "r:" + m["id"], "style": "primary"}]] if retry else []}
+          where = {"inline_message_id": m["im"]} if m.get("im") else {"chat_id": m["chat"], "message_id": m["status"]}
+          data = urllib.parse.urlencode(dict(where, text=text, parse_mode="HTML", reply_markup=json.dumps(kb))).encode()
+          try:
+              urllib.request.urlopen("https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/editMessageText", data, timeout=20)
+          except Exception:
+              pass
+          PY

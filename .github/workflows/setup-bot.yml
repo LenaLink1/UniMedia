@@ -1,0 +1,167 @@
+name: Setup bot
+on:
+  workflow_dispatch:
+    inputs:
+      name: {required: true}
+      admins: {required: true}
+      access: {required: true}
+      allowed: {required: false}
+      vault: {required: false}
+      tz: {required: false}
+      title: {required: false}
+      about: {required: false}
+      replace: {required: true}
+permissions:
+  contents: read
+concurrency: deploy-worker
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CFG: ${{ toJSON(inputs) }}
+      REPO: ${{ github.repository }}
+      REF: ${{ github.ref_name }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      GH_PAT: ${{ secrets.GH_PAT }}
+      WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+      TG_API_ID: ${{ secrets.TG_API_ID }}
+      TG_API_HASH: ${{ secrets.TG_API_HASH }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - name: Build everything
+        id: build
+        run: |
+          cat > /tmp/setup.py <<'PY'
+          import json, os, subprocess, time, urllib.request, urllib.error
+          E = os.environ; C = json.loads(E["CFG"]); name = C["name"]
+          def req(url, body=None, method=None, auth=None):
+              h = {"Content-Type": "application/json", "User-Agent": "liftoff"}
+              if auth: h["Authorization"] = "Bearer " + auth
+              r = urllib.request.Request(url, None if body is None else json.dumps(body).encode(), h, method=method)
+              try:
+                  with urllib.request.urlopen(r, timeout=30) as x: return x.status, json.load(x)
+              except urllib.error.HTTPError as e:
+                  try: return e.code, json.load(e)
+                  except ValueError: return e.code, {}
+              except (OSError, ValueError): return 0, {}
+          def cf(path, body=None, method=None):
+              return req("https://api.cloudflare.com/client/v4/accounts/" + E["CLOUDFLARE_ACCOUNT_ID"] + path, body, method, E["CLOUDFLARE_API_TOKEN"])
+          def must(res, what):
+              if not res[1].get("success", res[1].get("ok")): raise SystemExit(what + " failed: " + json.dumps(res[1])[:400])
+              return res[1].get("result")
+          bot = "https://api.telegram.org/bot%s/" % E["BOT_TOKEN"]
+          must(req(bot + "getMe"), "Telegram bot token check")
+          if must(req(bot + "getWebhookInfo"), "Webhook check")["url"] and C["replace"] != "true": raise SystemExit("This bot already has a webhook. Turn on Replace existing bot.")
+          code = cf("/workers/scripts/%s/settings" % name)[0]
+          if code == 200 and C["replace"] != "true": raise SystemExit("A Worker with this name already exists.")
+          if code not in (200, 404): raise SystemExit("Cloudflare check failed, HTTP %s" % code)
+          title, kv, page = name + "-settings", None, 1
+          while not kv:
+              items = must(cf("/storage/kv/namespaces?per_page=100&page=%d" % page), "KV list")
+              kv = next((n["id"] for n in items if n["title"] == title), None)
+              if len(items) < 100: break
+              page += 1
+          kv = kv or must(cf("/storage/kv/namespaces", {"title": title}), "KV create")["id"]
+          sub = (cf("/workers/subdomain")[1].get("result") or {}).get("subdomain")
+          if not sub:
+              sub = must(cf("/workers/subdomain", {"subdomain": name + "-" + os.urandom(3).hex()}, "PUT"), "Subdomain")["subdomain"]
+          v = {"GH_REPO": E["REPO"], "GH_REF": E["REF"], "ADMIN_IDS": C["admins"], "ACCESS_MODE": C["access"]}
+          for k, key in (("allowed", "ALLOWED_CHAT_IDS"), ("vault", "VAULT_CHAT"), ("tz", "PANEL_TZ")):
+              if C.get(k): v[key] = C[k]
+          json.dump({"name": name, "main": "worker.js", "compatibility_date": "2026-01-01", "workers_dev": True, "vars": v,
+              "kv_namespaces": [{"binding": "SETTINGS", "id": kv}],
+              "durable_objects": {"bindings": [{"name": "COORD", "class_name": "Coordinator"}]},
+              "migrations": [{"tag": "v1", "new_sqlite_classes": ["Coordinator"]}],
+              "triggers": {"crons": ["*/5 * * * *"]}}, open("wrangler.json", "w"))
+          def wr(*a): subprocess.run(["npx", "--yes", "wrangler@4", *a, "--config", "wrangler.json"], check=True)
+          wr("deploy")
+          json.dump({"BOT_TOKEN": E["BOT_TOKEN"], "WEBHOOK_SECRET": E["WEBHOOK_SECRET"], "GH_TOKEN": E["GH_PAT"]}, open("/tmp/s.json", "w"))
+          wr("secret", "bulk", "/tmp/s.json"); os.remove("/tmp/s.json")
+          url = "https://%s.%s.workers.dev" % (name, sub)
+          for i in range(30):
+              if req(url + "/health")[0] == 200: break
+              time.sleep(5)
+          else: raise SystemExit("The Worker did not answer at " + url)
+          def tg(m, body): return req("https://api.telegram.org/bot%s/%s" % (E["BOT_TOKEN"], m), body)
+          must(tg("setWebhook", {"url": url, "secret_token": E["WEBHOOK_SECRET"], "allowed_updates": ["message", "callback_query", "inline_query", "chosen_inline_result"]}), "Webhook")
+          cmds = [{"command": c, "description": d} for c, d in (("start", "Start the bot"), ("help", "How to use it"), ("setting", "Chat settings"), ("mp3", "Audio from a link"), ("gif", "Link as a GIF"), ("cancel", "Cancel downloads"), ("id", "Show this chat ID"))]
+          must(tg("setMyCommands", {"commands": cmds}), "Commands")
+          for a in C["admins"].split(","):
+              tg("setMyCommands", {"commands": cmds + [{"command": "admin", "description": "Admin panel"}], "scope": {"type": "chat", "chat_id": int(a)}})
+          tg("setChatMenuButton", {"menu_button": {"type": "commands"}})
+          if C.get("title"): tg("setMyName", {"name": C["title"]})
+          if C.get("about"):
+              tg("setMyShortDescription", {"short_description": C["about"][:120]})
+              tg("setMyDescription", {"description": C["about"]})
+          json.dump({"url": url, "kv": kv, "vars": v, "cmds": cmds}, open("/tmp/state.json", "w"))
+          print("Ready at " + url)
+          PY
+          python3 /tmp/setup.py
+          cat > /tmp/verify.py <<'PY'
+          import asyncio, json, os, sys, urllib.request
+          E = os.environ; C = json.loads(E["CFG"]); S = json.load(open("/tmp/state.json")); bad = []
+          def get(url, auth=None, body=None):
+              h = {"User-Agent": "liftoff", "Content-Type": "application/json"}
+              if auth: h["Authorization"] = "Bearer " + auth
+              with urllib.request.urlopen(urllib.request.Request(url, body and json.dumps(body).encode(), h), timeout=30) as r: return json.load(r)
+          def tg(m, body=None): return get("https://api.telegram.org/bot%s/%s" % (E["BOT_TOKEN"], m), body=body or {})["result"]
+          def cf(p): return get("https://api.cloudflare.com/client/v4/accounts/%s/workers/scripts/%s/%s" % (E["CLOUDFLARE_ACCOUNT_ID"], C["name"], p), E["CLOUDFLARE_API_TOKEN"])["result"]
+          def ok(label, good):
+              print(("OK   " if good else "FAIL ") + label)
+              if not good: bad.append(label)
+          what = sys.argv[1]
+          if what == "worker":
+              h = get(S["url"] + "/health"); ok("health and queue", h.get("ok") and h.get("queue"))
+              b = {x["name"]: x for x in cf("settings")["bindings"]}
+              ok("KV", b.get("SETTINGS", {}).get("namespace_id") == S["kv"])
+              ok("Durable Object", b.get("COORD", {}).get("class_name") == "Coordinator")
+              for k, val in S["vars"].items(): ok("variable " + k, b.get(k, {}).get("text") == val)
+              for k in ("BOT_TOKEN", "WEBHOOK_SECRET", "GH_TOKEN"): ok("secret " + k, b.get(k, {}).get("type") == "secret_text")
+              ok("cron", any(x["cron"] == "*/5 * * * *" for x in cf("schedules")["schedules"]))
+          elif what == "webhook":
+              w = tg("getWebhookInfo"); ok("address", w["url"].rstrip("/") == S["url"])
+              ok("no delivery error", not w.get("last_error_message"))
+              ok("update types", {"message", "callback_query", "inline_query", "chosen_inline_result"} <= set(w.get("allowed_updates", [])))
+          elif what == "profile":
+              ok("commands", tg("getMyCommands") == S["cmds"])
+              ok("menu button", tg("getChatMenuButton")["type"] == "commands")
+              if C.get("title"): ok("name", tg("getMyName")["name"] == C["title"])
+              if C.get("about"): ok("description", tg("getMyDescription")["description"] == C["about"].strip())
+          elif what == "admin":
+              for a in C["admins"].split(","):
+                  cmds = tg("getMyCommands", {"scope": {"type": "chat", "chat_id": int(a)}})
+                  ok("admin command for " + a, any(c["command"] == "admin" for c in cmds))
+          elif what == "github":
+              r = get("https://api.github.com/repos/%s/actions/workflows/download.yml" % E["REPO"], E["GH_PAT"]); ok("download workflow is active", r["state"] == "active")
+          elif what == "keys":
+              from telethon import TelegramClient
+              from telethon.sessions import StringSession
+              async def main():
+                  c = TelegramClient(StringSession(), int(E["TG_API_ID"]), E["TG_API_HASH"])
+                  await c.start(bot_token=E["BOT_TOKEN"]); ok("API ID and hash", await c.is_user_authorized()); await c.disconnect()
+              asyncio.run(main())
+          sys.exit(1 if bad else 0)
+          PY
+      - name: "Check: Cloudflare Worker, storage and variables"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 /tmp/verify.py worker
+      - name: "Check: Telegram webhook"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 /tmp/verify.py webhook
+      - name: "Check: Bot commands and profile"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 /tmp/verify.py profile
+      - name: "Check: Admin command (send /start to the bot first)"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 /tmp/verify.py admin
+      - name: "Check: Bot's GitHub token can read the workflow"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 /tmp/verify.py github
+      - name: "Check: Telegram API ID and hash"
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: pip install -q telethon && python3 /tmp/verify.py keys
